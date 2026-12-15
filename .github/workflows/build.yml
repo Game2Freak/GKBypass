@@ -17,10 +17,14 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
 
+      - name: Install dependencies
+        run: |
+          brew install ldid dpkg
+
       - name: Install Theos
         run: |
           export THEOS=$HOME/theos
-          git clone --recursive https://github.com/theos/theos.git "$THEOS"
+          git clone --recursive https://github.com "$THEOS"
           echo "THEOS=$THEOS" >> $GITHUB_ENV
 
       - name: Install iOS SDK
@@ -28,7 +32,7 @@ jobs:
           export THEOS=$HOME/theos
           mkdir -p "$THEOS/sdks"
           curl -fsSL -o /tmp/sdks.tar.gz \
-            https://github.com/theos/sdks/archive/refs/heads/master.tar.gz
+            https://github.com
           tar -xzf /tmp/sdks.tar.gz -C /tmp
           cp -R /tmp/sdks-master/iPhoneOS*.sdk "$THEOS/sdks/" 2>/dev/null || true
           ls "$THEOS/sdks"
@@ -36,7 +40,7 @@ jobs:
       - name: Build package
         run: |
           export THEOS=$HOME/theos
-          export PATH=$THEOS/bin:$PATH
+          export PATH=$THEOS/bin:/opt/homebrew/bin:$PATH
           make package FINALPACKAGE=1
           mkdir -p out
           cp packages/*.deb out/ 2>/dev/null || true
