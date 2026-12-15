@@ -82,7 +82,7 @@ static void GKHookGate(void) {
         Method m = class_getInstanceMethod([NSBundle class],
                                            @selector(objectForInfoDictionaryKey:));
         if (m) {
-            orig_infoKey = (void *)method_getImplementation(m);
+            orig_infoKey = (id (*)(id, SEL, NSString *))method_getImplementation(m);
             method_setImplementation(m, (IMP)new_infoKey);
             GKLog(@"version fix on");
         }
