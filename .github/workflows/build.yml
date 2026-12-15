@@ -24,16 +24,16 @@ jobs:
       - name: Install Theos
         run: |
           export THEOS=$HOME/theos
-          REPO="https://github.com"
-          git clone --recursive "$REPO" "$THEOS"
+          HOST="github.com"
+          git clone --recursive "https://${HOST}/theos/theos.git" "$THEOS"
           echo "THEOS=$THEOS" >> $GITHUB_ENV
 
       - name: Install iOS SDK
         run: |
           export THEOS=$HOME/theos
           mkdir -p "$THEOS/sdks"
-          SDK_URL="https://github.com"
-          curl -fsSL -o /tmp/sdks.tar.gz "$SDK_URL"
+          HOST="github.com"
+          curl -fsSL -o /tmp/sdks.tar.gz "https://${HOST}/theos/sdks/archive/refs/heads/master.tar.gz"
           tar -xzf /tmp/sdks.tar.gz -C /tmp
           cp -R /tmp/sdks-master/iPhoneOS*.sdk "$THEOS/sdks/" 2>/dev/null || true
           ls "$THEOS/sdks"
