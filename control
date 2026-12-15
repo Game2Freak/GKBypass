@@ -1,0 +1,8 @@
+Package: com.gk.bypass
+Name: Greene King Bypass
+Version: 1.0
+Architecture: iphoneos-arm64
+Description: Greene King Order and Pay compatibility fix for LiveContainer
+Maintainer: local
+Author: local
+Section: Tweaks
