@@ -2,162 +2,172 @@
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
+#import <StoreKit/StoreKit.h>
 #import <mach-o/dyld.h>
 #import <sys/stat.h>
 #import <dispatch/dispatch.h>
 
 static void GKAdd(NSMutableString *report, NSString *text) {
-    [report appendFormat:@"%@\n", text];
+    [report appendFormat:@"%@\n", text ?: @"Unknown"];
 }
 
-static NSString *GKYesNo(BOOL value) {
+static NSString *GKBool(BOOL value) {
     return value ? @"YES" : @"NO";
 }
 
-static NSString *GKCreateDiagnosticReport(void) {
-    NSMutableString *report = [NSMutableString string];
+static NSString *GKClassStatus(NSString *name) {
+    return NSClassFromString(name) ? @"FOUND" : @"NOT FOUND";
+}
 
+static NSString *GKCreateReport(void) {
+    NSMutableString *r = [NSMutableString string];
     NSBundle *bundle = [NSBundle mainBundle];
     NSDictionary *info = bundle.infoDictionary;
 
-    GKAdd(report, @"GK DIAGNOSTIC REPORT");
-    GKAdd(report, @"====================");
-    GKAdd(report, @"");
+    GKAdd(r, @"GK DIAGNOSTIC REPORT - VERSION 3");
+    GKAdd(r, @"================================");
+    GKAdd(r, @"");
 
-    GKAdd(report, @"1. APP INFORMATION");
-    GKAdd(report, @"------------------");
+    GKAdd(r, @"1. APP INFORMATION");
+    GKAdd(r, @"------------------");
 
-    GKAdd(report, [NSString stringWithFormat:
-        @"Tweak status: RUNNING"]);
+    GKAdd(r, [NSString stringWithFormat:
+        @"Bundle ID: %@", bundle.bundleIdentifier ?: @"Unknown"]);
 
-    GKAdd(report, [NSString stringWithFormat:
-        @"Bundle ID: %@",
-        bundle.bundleIdentifier ?: @"Unknown"]);
+    GKAdd(r, [NSString stringWithFormat:
+        @"Version: %@", info[@"CFBundleShortVersionString"] ?: @"Unknown"]);
 
-    GKAdd(report, [NSString stringWithFormat:
-        @"App version: %@",
-        info[@"CFBundleShortVersionString"] ?: @"Unknown"]);
+    GKAdd(r, [NSString stringWithFormat:
+        @"Build: %@", info[@"CFBundleVersion"] ?: @"Unknown"]);
 
-    GKAdd(report, [NSString stringWithFormat:
-        @"Build: %@",
-        info[@"CFBundleVersion"] ?: @"Unknown"]);
+    GKAdd(r, [NSString stringWithFormat:
+        @"Bundle path: %@", bundle.bundlePath ?: @"Unknown"]);
 
-    GKAdd(report, [NSString stringWithFormat:
-        @"Bundle path: %@",
-        bundle.bundlePath ?: @"Unknown"]);
+    GKAdd(r, @"");
 
-    GKAdd(report, [NSString stringWithFormat:
-        @"Executable: %@",
-        bundle.executablePath ?: @"Unknown"]);
+    GKAdd(r, @"2. STOREKIT RECEIPT");
+    GKAdd(r, @"-------------------");
 
-    GKAdd(report, @"");
-
-    GKAdd(report, @"2. RECEIPT AVAILABILITY");
-    GKAdd(report, @"-----------------------");
-
-    NSURL *receiptURL = [bundle appStoreReceiptURL];
-
-    BOOL receiptExists = NO;
-    unsigned long long receiptSize = 0;
+    NSURL *receiptURL = bundle.appStoreReceiptURL;
+    BOOL exists = NO;
+    unsigned long long size = 0;
 
     if (receiptURL) {
-        struct stat receiptStat;
-
-        if (stat(receiptURL.fileSystemRepresentation,
-                 &receiptStat) == 0 &&
-            S_ISREG(receiptStat.st_mode)) {
-            receiptExists = YES;
-            receiptSize = (unsigned long long)receiptStat.st_size;
+        struct stat st;
+        if (stat(receiptURL.fileSystemRepresentation, &st) == 0 &&
+            S_ISREG(st.st_mode)) {
+            exists = YES;
+            size = (unsigned long long)st.st_size;
         }
     }
 
-    GKAdd(report, [NSString stringWithFormat:
-        @"Receipt URL available: %@",
-        GKYesNo(receiptURL != nil)]);
+    GKAdd(r, [NSString stringWithFormat:
+        @"Receipt URL available: %@", GKBool(receiptURL != nil)]);
 
-    GKAdd(report, [NSString stringWithFormat:
-        @"Receipt file exists: %@",
-        GKYesNo(receiptExists)]);
+    GKAdd(r, [NSString stringWithFormat:
+        @"Receipt file exists: %@", GKBool(exists)]);
 
-    GKAdd(report, [NSString stringWithFormat:
-        @"Receipt file size: %llu bytes",
-        receiptSize]);
+    GKAdd(r, [NSString stringWithFormat:
+        @"Receipt size: %llu bytes", size]);
 
-    GKAdd(report, @"");
-    GKAdd(report, @"Note: File existence does not establish receipt validity.");
-    GKAdd(report, @"");
+    GKAdd(r, @"Receipt contents: NOT READ");
+    GKAdd(r, @"Receipt refresh: NOT REQUESTED");
+    GKAdd(r, @"");
 
-    GKAdd(report, @"3. FRAMEWORK AVAILABILITY");
-    GKAdd(report, @"-------------------------");
+    GKAdd(r, @"3. FIREBASE CLASS AVAILABILITY");
+    GKAdd(r, @"------------------------------");
 
-    NSArray *frameworks = @[
-        @"StoreKit",
-        @"DeviceCheck",
-        @"AuthenticationServices",
-        @"Security",
-        @"WebKit",
-        @"CryptoKit"
-    ];
-
-    for (NSString *framework in frameworks) {
-        NSString *path = [NSString stringWithFormat:
-            @"/System/Library/Frameworks/%@.framework",
-            framework];
-
-        BOOL exists =
-            [[NSFileManager defaultManager] fileExistsAtPath:path];
-
-        GKAdd(report, [NSString stringWithFormat:
-            @"%@: %@",
-            framework,
-            GKYesNo(exists)]);
-    }
-
-    GKAdd(report, @"");
-
-    GKAdd(report, @"4. FIREBASE AND AUTHENTICATION CLASSES");
-    GKAdd(report, @"--------------------------------------");
-
-    NSArray *classes = @[
+    NSArray *firebaseClasses = @[
         @"FIRApp",
         @"FIRAppCheck",
         @"FIRAppCheckToken",
+        @"FIRAppCheckProvider",
+        @"FIRAppCheckProviderFactory",
         @"FIRDeviceCheckProvider",
         @"FIRAppAttestProvider",
-        @"FIRAuth",
         @"FIRInstallations",
-        @"ASAuthorizationController",
+        @"FIRAuth"
+    ];
+
+    for (NSString *name in firebaseClasses) {
+        GKAdd(r, [NSString stringWithFormat:
+            @"%@: %@", name, GKClassStatus(name)]);
+    }
+
+    GKAdd(r, @"");
+
+    GKAdd(r, @"4. FIREBASE APP CHECK API AVAILABILITY");
+    GKAdd(r, @"--------------------------------------");
+
+    Class appCheckClass = NSClassFromString(@"FIRAppCheck");
+
+    if (appCheckClass) {
+        SEL sharedSelector = NSSelectorFromString(@"appCheck");
+
+        GKAdd(r, [NSString stringWithFormat:
+            @"appCheck selector: %@",
+            [appCheckClass respondsToSelector:sharedSelector]
+                ? @"AVAILABLE" : @"NOT AVAILABLE"]);
+
+        SEL tokenSelector =
+            NSSelectorFromString(@"tokenForcingRefresh:completion:");
+
+        GKAdd(r, [NSString stringWithFormat:
+            @"Token request selector: %@",
+            [appCheckClass instancesRespondToSelector:tokenSelector]
+                ? @"AVAILABLE" : @"NOT AVAILABLE"]);
+    } else {
+        GKAdd(r, @"FIRAppCheck class unavailable.");
+    }
+
+    GKAdd(r, @"No token requested or modified.");
+    GKAdd(r, @"");
+
+    GKAdd(r, @"5. STOREKIT CLASS AVAILABILITY");
+    GKAdd(r, @"------------------------------");
+
+    NSArray *storeClasses = @[
+        @"SKPaymentQueue",
         @"SKReceiptRefreshRequest",
+        @"SKProductsRequest",
+        @"SKPaymentTransaction",
+        @"SKStorefront",
+        @"SKAppTransaction"
+    ];
+
+    for (NSString *name in storeClasses) {
+        GKAdd(r, [NSString stringWithFormat:
+            @"%@: %@", name, GKClassStatus(name)]);
+    }
+
+    GKAdd(r, @"");
+    GKAdd(r, @"6. SECURITY CLASS AVAILABILITY");
+    GKAdd(r, @"------------------------------");
+
+    NSArray *securityClasses = @[
+        @"DCDevice",
+        @"DCAppAttestService",
+        @"ASAuthorizationController",
         @"IOSSecurityChecksProvider"
     ];
 
-    for (NSString *className in classes) {
-        Class cls = NSClassFromString(className);
-
-        GKAdd(report, [NSString stringWithFormat:
-            @"%@: %@",
-            className,
-            cls ? @"FOUND" : @"NOT FOUND"]);
+    for (NSString *name in securityClasses) {
+        GKAdd(r, [NSString stringWithFormat:
+            @"%@: %@", name, GKClassStatus(name)]);
     }
 
-    GKAdd(report, @"");
+    GKAdd(r, @"");
+    GKAdd(r, @"7. LOADED RELEVANT LIBRARIES");
+    GKAdd(r, @"----------------------------");
 
-    GKAdd(report, @"5. LOADED RELEVANT LIBRARIES");
-    GKAdd(report, @"----------------------------");
+    uint32_t count = _dyld_image_count();
+    NSUInteger matches = 0;
 
-    uint32_t imageCount = _dyld_image_count();
-    NSUInteger matched = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const char *raw = _dyld_get_image_name(i);
+        if (!raw) continue;
 
-    for (uint32_t i = 0; i < imageCount; i++) {
-        const char *imageName = _dyld_get_image_name(i);
-
-        if (!imageName) {
-            continue;
-        }
-
-        NSString *path =
-            [NSString stringWithUTF8String:imageName];
-
+        NSString *path = [NSString stringWithUTF8String:raw];
         NSString *lower = path.lowercaseString;
 
         if ([lower containsString:@"firebase"] ||
@@ -165,151 +175,110 @@ static NSString *GKCreateDiagnosticReport(void) {
             [lower containsString:@"appattest"] ||
             [lower containsString:@"devicecheck"] ||
             [lower containsString:@"auth0"] ||
-            [lower containsString:@"storekit"] ||
-            [lower containsString:@"greeneking"] ||
-            [lower containsString:@"security"]) {
-
-            GKAdd(report, path);
-            matched++;
+            [lower containsString:@"storekit"]) {
+            GKAdd(r, path);
+            matches++;
         }
     }
 
-    if (matched == 0) {
-        GKAdd(report, @"No matching loaded libraries found.");
+    if (matches == 0) {
+        GKAdd(r, @"No matching libraries found.");
     }
 
-    GKAdd(report, [NSString stringWithFormat:
-        @"\nTotal loaded images: %u", imageCount]);
+    GKAdd(r, [NSString stringWithFormat:
+        @"Total loaded images: %u", count]);
 
-    GKAdd(report, @"");
-    GKAdd(report, @"====================");
-    GKAdd(report, @"END OF REPORT");
+    GKAdd(r, @"");
+    GKAdd(r, @"================================");
+    GKAdd(r, @"END OF REPORT");
 
-    return report;
+    return r;
 }
 
-static UIViewController *GKTopViewController(
-    UIViewController *controller
-) {
-    if (controller.presentedViewController) {
-        return GKTopViewController(
-            controller.presentedViewController);
-    }
+static UIViewController *GKTop(UIViewController *vc) {
+    if (vc.presentedViewController)
+        return GKTop(vc.presentedViewController);
 
-    if ([controller isKindOfClass:
-            [UINavigationController class]]) {
-        return GKTopViewController(
-            ((UINavigationController *)controller).visibleViewController);
-    }
+    if ([vc isKindOfClass:[UINavigationController class]])
+        return GKTop(((UINavigationController *)vc).visibleViewController);
 
-    if ([controller isKindOfClass:
-            [UITabBarController class]]) {
-        return GKTopViewController(
-            ((UITabBarController *)controller).selectedViewController);
-    }
+    if ([vc isKindOfClass:[UITabBarController class]])
+        return GKTop(((UITabBarController *)vc).selectedViewController);
 
-    return controller;
+    return vc;
 }
 
-static UIWindow *GKGetActiveWindow(void) {
-    UIApplication *application =
-        [UIApplication sharedApplication];
+static UIWindow *GKWindow(void) {
+    for (UIScene *scene in
+         [UIApplication sharedApplication].connectedScenes) {
 
-    for (UIScene *scene in application.connectedScenes) {
-        if (![scene isKindOfClass:[UIWindowScene class]]) {
+        if (![scene isKindOfClass:[UIWindowScene class]])
             continue;
-        }
 
         if (scene.activationState !=
-            UISceneActivationStateForegroundActive) {
+            UISceneActivationStateForegroundActive)
             continue;
-        }
 
-        UIWindowScene *windowScene = (UIWindowScene *)scene;
-
-        for (UIWindow *window in windowScene.windows) {
-            if (window.isKeyWindow) {
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            if (window.isKeyWindow)
                 return window;
-            }
         }
     }
 
     return nil;
 }
 
-static void GKShowDiagnostics(void) {
-    @autoreleasepool {
-        NSString *report = GKCreateDiagnosticReport();
+static void GKShow(void) {
+    NSString *report = GKCreateReport();
+    NSLog(@"[GKDiagnostics] %@", report);
 
-        NSLog(@"[GKDiagnostics] %@", report);
+    UIWindow *window = GKWindow();
+    if (!window.rootViewController) return;
 
-        UIWindow *window = GKGetActiveWindow();
+    UIViewController *top = GKTop(window.rootViewController);
 
-        UIViewController *root = window.rootViewController;
+    UIAlertController *alert =
+        [UIAlertController alertControllerWithTitle:@"GK Diagnostics v3"
+            message:report
+            preferredStyle:UIAlertControllerStyleAlert];
 
-        if (!root) {
-            NSLog(@"[GKDiagnostics] No active window.");
-            return;
-        }
+    [alert addAction:
+        [UIAlertAction actionWithTitle:@"Copy diagnostics"
+            style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *action) {
 
-        UIViewController *top = GKTopViewController(root);
+                [UIPasteboard generalPasteboard].string = report;
 
-        UIAlertController *alert =
-            [UIAlertController
-                alertControllerWithTitle:@"GK Diagnostics"
-                message:report
-                preferredStyle:UIAlertControllerStyleAlert];
+                UIAlertController *done =
+                    [UIAlertController alertControllerWithTitle:@"Copied"
+                        message:@"Paste the report into ChatGPT."
+                        preferredStyle:UIAlertControllerStyleAlert];
 
-        UIAlertAction *copy =
-            [UIAlertAction
-                actionWithTitle:@"Copy diagnostics"
-                style:UIAlertActionStyleDefault
-                handler:^(UIAlertAction *action) {
+                [done addAction:
+                    [UIAlertAction actionWithTitle:@"OK"
+                        style:UIAlertActionStyleDefault
+                        handler:nil]];
 
-                    [UIPasteboard generalPasteboard].string = report;
+                [top presentViewController:done
+                    animated:YES completion:nil];
+            }]];
 
-                    UIAlertController *confirmation =
-                        [UIAlertController
-                            alertControllerWithTitle:@"Copied"
-                            message:@"Diagnostic report copied. Paste it into ChatGPT."
-                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:
+        [UIAlertAction actionWithTitle:@"Close"
+            style:UIAlertActionStyleCancel
+            handler:nil]];
 
-                    [confirmation addAction:
-                        [UIAlertAction
-                            actionWithTitle:@"OK"
-                            style:UIAlertActionStyleDefault
-                            handler:nil]];
-
-                    [top presentViewController:confirmation
-                                      animated:YES
-                                    completion:nil];
-                }];
-
-        UIAlertAction *close =
-            [UIAlertAction
-                actionWithTitle:@"Close"
-                style:UIAlertActionStyleCancel
-                handler:nil];
-
-        [alert addAction:copy];
-        [alert addAction:close];
-
-        [top presentViewController:alert
-                          animated:YES
-                        completion:nil];
-    }
+    [top presentViewController:alert animated:YES completion:nil];
 }
 
 %ctor {
     @autoreleasepool {
-        NSLog(@"[GKDiagnostics] Constructor started.");
+        NSLog(@"[GKDiagnostics] Version 3 loaded.");
 
         dispatch_after(
-            dispatch_time(DISPATCH_TIME_NOW,
-                          3 * NSEC_PER_SEC),
+            dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC),
             dispatch_get_main_queue(), ^{
-                GKShowDiagnostics();
-            }
-        );
+                GKShow();
+            });
     }
 }
