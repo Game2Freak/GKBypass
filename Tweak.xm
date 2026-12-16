@@ -394,7 +394,7 @@ static NSString *GKCreateReport(void) {
     GKAdd(r, @"No credentials, tokens, cookies, headers or body data collected.");
     GKAdd(r, @"URLs, query strings and dynamic project/app identifiers are not recorded.");
     GKAdd(r, @"Requests and responses are not modified.");
-    GKAdd(r, "");
+    GKAdd(r, @"");
 
     @synchronized (GKNetworkEvents) {
         if (GKNetworkEvents.count == 0) {
