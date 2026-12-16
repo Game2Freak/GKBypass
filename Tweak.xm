@@ -5,7 +5,10 @@
 #import <StoreKit/StoreKit.h>
 #import <mach-o/dyld.h>
 #import <sys/stat.h>
+#import <unistd.h>
 #import <dispatch/dispatch.h>
+
+static NSMutableArray *GKReceiptSnapshots;
 
 static void GKAdd(NSMutableString *report, NSString *text) {
     [report appendFormat:@"%@\n", text ?: @"Unknown"];
@@ -19,13 +22,72 @@ static NSString *GKClassStatus(NSString *name) {
     return NSClassFromString(name) ? @"FOUND" : @"NOT FOUND";
 }
 
+static NSString *GKAppState(void) {
+    switch ([UIApplication sharedApplication].applicationState) {
+        case UIApplicationStateActive:
+            return @"ACTIVE";
+        case UIApplicationStateInactive:
+            return @"INACTIVE";
+        case UIApplicationStateBackground:
+            return @"BACKGROUND";
+        default:
+            return @"UNKNOWN";
+    }
+}
+
+// Read receipt file metadata only. Never reads receipt contents.
+static void GKCaptureReceiptSnapshot(NSString *label) {
+    NSBundle *bundle = [NSBundle mainBundle];
+    NSURL *receiptURL = bundle.appStoreReceiptURL;
+
+    BOOL exists = NO;
+    BOOL readable = NO;
+    unsigned long long size = 0;
+    BOOL regularFile = NO;
+
+    if (receiptURL) {
+        struct stat st;
+
+        if (stat(receiptURL.fileSystemRepresentation, &st) == 0) {
+            exists = YES;
+            regularFile = S_ISREG(st.st_mode);
+
+            if (regularFile) {
+                size = (unsigned long long)st.st_size;
+                readable = (access(receiptURL.fileSystemRepresentation, R_OK) == 0);
+            }
+        }
+    }
+
+    NSString *snapshot = [NSString stringWithFormat:
+        @"[%@]\n"
+        "App state: %@\n"
+        "Receipt URL available: %@\n"
+        "Receipt file exists: %@\n"
+        "Regular file: %@\n"
+        "Readable: %@\n"
+        "File size: %llu bytes\n",
+        label,
+        GKAppState(),
+        GKBool(receiptURL != nil),
+        GKBool(exists),
+        GKBool(regularFile),
+        GKBool(readable),
+        size
+    ];
+
+    [GKReceiptSnapshots addObject:snapshot];
+
+    NSLog(@"[GKDiagnostics] Receipt snapshot: %@", snapshot);
+}
+
 static NSString *GKCreateReport(void) {
     NSMutableString *r = [NSMutableString string];
     NSBundle *bundle = [NSBundle mainBundle];
     NSDictionary *info = bundle.infoDictionary;
 
-    GKAdd(r, @"GK DIAGNOSTIC REPORT - VERSION 3");
-    GKAdd(r, @"================================");
+    GKAdd(r, @"GK DIAGNOSTIC REPORT - VERSION 4");
+    GKAdd(r, @"=================================");
     GKAdd(r, @"");
 
     GKAdd(r, @"1. APP INFORMATION");
@@ -45,34 +107,19 @@ static NSString *GKCreateReport(void) {
 
     GKAdd(r, @"");
 
-    GKAdd(r, @"2. STOREKIT RECEIPT");
-    GKAdd(r, @"-------------------");
-
-    NSURL *receiptURL = bundle.appStoreReceiptURL;
-    BOOL exists = NO;
-    unsigned long long size = 0;
-
-    if (receiptURL) {
-        struct stat st;
-        if (stat(receiptURL.fileSystemRepresentation, &st) == 0 &&
-            S_ISREG(st.st_mode)) {
-            exists = YES;
-            size = (unsigned long long)st.st_size;
-        }
-    }
-
-    GKAdd(r, [NSString stringWithFormat:
-        @"Receipt URL available: %@", GKBool(receiptURL != nil)]);
-
-    GKAdd(r, [NSString stringWithFormat:
-        @"Receipt file exists: %@", GKBool(exists)]);
-
-    GKAdd(r, [NSString stringWithFormat:
-        @"Receipt size: %llu bytes", size]);
-
-    GKAdd(r, @"Receipt contents: NOT READ");
-    GKAdd(r, @"Receipt refresh: NOT REQUESTED");
+    GKAdd(r, @"2. RECEIPT MONITORING");
+    GKAdd(r, @"---------------------");
+    GKAdd(r, @"Metadata only. Receipt contents were NOT read.");
+    GKAdd(r, @"Receipt refresh was NOT requested.");
     GKAdd(r, @"");
+
+    if (GKReceiptSnapshots.count > 0) {
+        for (NSString *snapshot in GKReceiptSnapshots) {
+            GKAdd(r, snapshot);
+        }
+    } else {
+        GKAdd(r, @"No receipt snapshots were captured.");
+    }
 
     GKAdd(r, @"3. FIREBASE CLASS AVAILABILITY");
     GKAdd(r, @"------------------------------");
@@ -120,7 +167,7 @@ static NSString *GKCreateReport(void) {
         GKAdd(r, @"FIRAppCheck class unavailable.");
     }
 
-    GKAdd(r, @"No token requested or modified.");
+    GKAdd(r, @"No App Check token requested or modified.");
     GKAdd(r, @"");
 
     GKAdd(r, @"5. STOREKIT CLASS AVAILABILITY");
@@ -141,6 +188,7 @@ static NSString *GKCreateReport(void) {
     }
 
     GKAdd(r, @"");
+
     GKAdd(r, @"6. SECURITY CLASS AVAILABILITY");
     GKAdd(r, @"------------------------------");
 
@@ -157,6 +205,7 @@ static NSString *GKCreateReport(void) {
     }
 
     GKAdd(r, @"");
+
     GKAdd(r, @"7. LOADED RELEVANT LIBRARIES");
     GKAdd(r, @"----------------------------");
 
@@ -189,7 +238,7 @@ static NSString *GKCreateReport(void) {
         @"Total loaded images: %u", count]);
 
     GKAdd(r, @"");
-    GKAdd(r, @"================================");
+    GKAdd(r, @"=================================");
     GKAdd(r, @"END OF REPORT");
 
     return r;
@@ -230,7 +279,8 @@ static UIWindow *GKWindow(void) {
 
 static void GKShow(void) {
     NSString *report = GKCreateReport();
-    NSLog(@"[GKDiagnostics] %@", report);
+
+    NSLog(@"[GKDiagnostics] Final report: %@", report);
 
     UIWindow *window = GKWindow();
     if (!window.rootViewController) return;
@@ -238,7 +288,7 @@ static void GKShow(void) {
     UIViewController *top = GKTop(window.rootViewController);
 
     UIAlertController *alert =
-        [UIAlertController alertControllerWithTitle:@"GK Diagnostics v3"
+        [UIAlertController alertControllerWithTitle:@"GK Diagnostics v4"
             message:report
             preferredStyle:UIAlertControllerStyleAlert];
 
@@ -273,10 +323,28 @@ static void GKShow(void) {
 
 %ctor {
     @autoreleasepool {
-        NSLog(@"[GKDiagnostics] Version 3 loaded.");
+        GKReceiptSnapshots = [NSMutableArray array];
 
+        NSLog(@"[GKDiagnostics] Version 4 loaded.");
+
+        // Capture receipt state at several points during normal app use.
+        NSArray *times = @[@3, @15, @30, @60];
+        
+        for (NSNumber *seconds in times) {
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW,
+                    (int64_t)(seconds.doubleValue * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                    GKCaptureReceiptSnapshot(
+                        [NSString stringWithFormat:
+                            @"%ld seconds after tweak load",
+                            (long)seconds.integerValue]);
+                });
+        }
+
+        // Show the collected report after the final snapshot.
         dispatch_after(
-            dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC),
+            dispatch_time(DISPATCH_TIME_NOW, 63 * NSEC_PER_SEC),
             dispatch_get_main_queue(), ^{
                 GKShow();
             });
