@@ -9,6 +9,10 @@
 #import <dispatch/dispatch.h>
 
 static NSMutableArray *GKReceiptSnapshots;
+static NSMutableArray *GKNetworkEvents;
+
+static IMP GKOriginalRequestTask = NULL;
+static IMP GKOriginalURLTask = NULL;
 
 static void GKAdd(NSMutableString *report, NSString *text) {
     [report appendFormat:@"%@\n", text ?: @"Unknown"];
@@ -24,26 +28,21 @@ static NSString *GKClassStatus(NSString *name) {
 
 static NSString *GKAppState(void) {
     switch ([UIApplication sharedApplication].applicationState) {
-        case UIApplicationStateActive:
-            return @"ACTIVE";
-        case UIApplicationStateInactive:
-            return @"INACTIVE";
-        case UIApplicationStateBackground:
-            return @"BACKGROUND";
-        default:
-            return @"UNKNOWN";
+        case UIApplicationStateActive: return @"ACTIVE";
+        case UIApplicationStateInactive: return @"INACTIVE";
+        case UIApplicationStateBackground: return @"BACKGROUND";
+        default: return @"UNKNOWN";
     }
 }
 
-// Read receipt file metadata only. Never reads receipt contents.
+// Receipt metadata only. Never reads receipt contents.
 static void GKCaptureReceiptSnapshot(NSString *label) {
-    NSBundle *bundle = [NSBundle mainBundle];
-    NSURL *receiptURL = bundle.appStoreReceiptURL;
+    NSURL *receiptURL = [NSBundle mainBundle].appStoreReceiptURL;
 
     BOOL exists = NO;
     BOOL readable = NO;
-    unsigned long long size = 0;
     BOOL regularFile = NO;
+    unsigned long long size = 0;
 
     if (receiptURL) {
         struct stat st;
@@ -54,7 +53,7 @@ static void GKCaptureReceiptSnapshot(NSString *label) {
 
             if (regularFile) {
                 size = (unsigned long long)st.st_size;
-                readable = (access(receiptURL.fileSystemRepresentation, R_OK) == 0);
+                readable = access(receiptURL.fileSystemRepresentation, R_OK) == 0;
             }
         }
     }
@@ -76,9 +75,144 @@ static void GKCaptureReceiptSnapshot(NSString *label) {
         size
     ];
 
-    [GKReceiptSnapshots addObject:snapshot];
+    @synchronized (GKReceiptSnapshots) {
+        [GKReceiptSnapshots addObject:snapshot];
+    }
 
     NSLog(@"[GKDiagnostics] Receipt snapshot: %@", snapshot);
+}
+
+// Record hostname and outcome only. No URL path, query, headers or body.
+static void GKRecordNetworkEvent(NSURLRequest *request,
+                                 NSURLResponse *response,
+                                 NSError *error,
+                                 NSString *source) {
+    NSString *host = request.URL.host ?: @"Unknown";
+    NSString *outcome = @"No HTTP response";
+
+    if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+        NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
+        outcome = [NSString stringWithFormat:@"HTTP status: %ld",
+                   (long)http.statusCode];
+    }
+
+    NSString *errorInfo = @"No transport error";
+
+    if (error) {
+        errorInfo = [NSString stringWithFormat:
+            @"Error domain: %@; code: %ld",
+            error.domain ?: @"Unknown",
+            (long)error.code];
+    }
+
+    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+    formatter.dateFormat = @"HH:mm:ss";
+
+    NSString *event = [NSString stringWithFormat:
+        @"[%@] %@\nHost: %@\n%@\n%@",
+        [formatter stringFromDate:[NSDate date]],
+        source,
+        host,
+        outcome,
+        errorInfo
+    ];
+
+    @synchronized (GKNetworkEvents) {
+        [GKNetworkEvents addObject:event];
+
+        // Keep the report bounded.
+        while (GKNetworkEvents.count > 40) {
+            [GKNetworkEvents removeObjectAtIndex:0];
+        }
+    }
+
+    NSLog(@"[GKDiagnostics] Network event: %@", event);
+}
+
+// NSURLSession dataTaskWithRequest:completionHandler:
+static NSURLSessionDataTask *GKRequestTask(
+    id self,
+    SEL cmd,
+    NSURLRequest *request,
+    void (^completionHandler)(NSData *, NSURLResponse *, NSError *)) {
+
+    if (!GKOriginalRequestTask) return nil;
+
+    void (^wrapped)(NSData *, NSURLResponse *, NSError *) =
+    ^(NSData *data, NSURLResponse *response, NSError *error) {
+
+        GKRecordNetworkEvent(request, response, error,
+                             @"NSURLSession request task");
+
+        // Pass the original result through unchanged.
+        if (completionHandler) {
+            completionHandler(data, response, error);
+        }
+    };
+
+    typedef NSURLSessionDataTask *(*OriginalFunction)(
+        id, SEL, NSURLRequest *,
+        void (^)(NSData *, NSURLResponse *, NSError *));
+
+    return ((OriginalFunction)GKOriginalRequestTask)(
+        self, cmd, request, wrapped);
+}
+
+// NSURLSession dataTaskWithURL:completionHandler:
+static NSURLSessionDataTask *GKURLTask(
+    id self,
+    SEL cmd,
+    NSURL *url,
+    void (^completionHandler)(NSData *, NSURLResponse *, NSError *)) {
+
+    if (!GKOriginalURLTask) return nil;
+
+    NSURLRequest *request = [NSURLRequest requestWithURL:url];
+
+    void (^wrapped)(NSData *, NSURLResponse *, NSError *) =
+    ^(NSData *data, NSURLResponse *response, NSError *error) {
+
+        GKRecordNetworkEvent(request, response, error,
+                             @"NSURLSession URL task");
+
+        if (completionHandler) {
+            completionHandler(data, response, error);
+        }
+    };
+
+    typedef NSURLSessionDataTask *(*OriginalFunction)(
+        id, SEL, NSURL *,
+        void (^)(NSData *, NSURLResponse *, NSError *));
+
+    return ((OriginalFunction)GKOriginalURLTask)(
+        self, cmd, url, wrapped);
+}
+
+static void GKInstallNetworkMonitoring(void) {
+    Class cls = [NSURLSession class];
+
+    SEL requestSelector =
+        @selector(dataTaskWithRequest:completionHandler:);
+
+    SEL urlSelector =
+        @selector(dataTaskWithURL:completionHandler:);
+
+    Method requestMethod = class_getInstanceMethod(cls, requestSelector);
+    Method urlMethod = class_getInstanceMethod(cls, urlSelector);
+
+    if (requestMethod && !GKOriginalRequestTask) {
+        GKOriginalRequestTask = (IMP)method_setImplementation(
+            requestMethod, (IMP)GKRequestTask);
+
+        NSLog(@"[GKDiagnostics] Request-task monitoring installed.");
+    }
+
+    if (urlMethod && !GKOriginalURLTask) {
+        GKOriginalURLTask = (IMP)method_setImplementation(
+            urlMethod, (IMP)GKURLTask);
+
+        NSLog(@"[GKDiagnostics] URL-task monitoring installed.");
+    }
 }
 
 static NSString *GKCreateReport(void) {
@@ -86,25 +220,20 @@ static NSString *GKCreateReport(void) {
     NSBundle *bundle = [NSBundle mainBundle];
     NSDictionary *info = bundle.infoDictionary;
 
-    GKAdd(r, @"GK DIAGNOSTIC REPORT - VERSION 4");
+    GKAdd(r, @"GK DIAGNOSTIC REPORT - VERSION 5");
     GKAdd(r, @"=================================");
     GKAdd(r, @"");
 
     GKAdd(r, @"1. APP INFORMATION");
     GKAdd(r, @"------------------");
-
     GKAdd(r, [NSString stringWithFormat:
         @"Bundle ID: %@", bundle.bundleIdentifier ?: @"Unknown"]);
-
     GKAdd(r, [NSString stringWithFormat:
         @"Version: %@", info[@"CFBundleShortVersionString"] ?: @"Unknown"]);
-
     GKAdd(r, [NSString stringWithFormat:
         @"Build: %@", info[@"CFBundleVersion"] ?: @"Unknown"]);
-
     GKAdd(r, [NSString stringWithFormat:
         @"Bundle path: %@", bundle.bundlePath ?: @"Unknown"]);
-
     GKAdd(r, @"");
 
     GKAdd(r, @"2. RECEIPT MONITORING");
@@ -113,27 +242,49 @@ static NSString *GKCreateReport(void) {
     GKAdd(r, @"Receipt refresh was NOT requested.");
     GKAdd(r, @"");
 
-    if (GKReceiptSnapshots.count > 0) {
+    @synchronized (GKReceiptSnapshots) {
         for (NSString *snapshot in GKReceiptSnapshots) {
             GKAdd(r, snapshot);
         }
-    } else {
-        GKAdd(r, @"No receipt snapshots were captured.");
     }
 
-    GKAdd(r, @"3. FIREBASE CLASS AVAILABILITY");
+    GKAdd(r, @"3. NETWORK DIAGNOSTICS");
+    GKAdd(r, @"----------------------");
+    GKAdd(r, @"Hostname and response metadata only.");
+    GKAdd(r, @"No credentials, tokens, cookies, headers or body data collected.");
+    GKAdd(r, @"Requests and responses are not modified.");
+    GKAdd(r, @"");
+
+    @synchronized (GKNetworkEvents) {
+        if (GKNetworkEvents.count == 0) {
+            GKAdd(r, @"No NSURLSession completion events captured.");
+        } else {
+            for (NSString *event in GKNetworkEvents) {
+                GKAdd(r, event);
+                GKAdd(r, @"");
+            }
+        }
+    }
+
+    GKAdd(r, @"4. NETWORK MONITOR STATUS");
+    GKAdd(r, @"-------------------------");
+    GKAdd(r, [NSString stringWithFormat:
+        @"Request task hook: %@",
+        GKOriginalRequestTask ? @"INSTALLED" : @"NOT INSTALLED"]);
+    GKAdd(r, [NSString stringWithFormat:
+        @"URL task hook: %@",
+        GKOriginalURLTask ? @"INSTALLED" : @"NOT INSTALLED"]);
+    GKAdd(r, @"Note: delegate-based and non-NSURLSession traffic may not appear.");
+    GKAdd(r, @"");
+
+    GKAdd(r, @"5. FIREBASE CLASS AVAILABILITY");
     GKAdd(r, @"------------------------------");
 
     NSArray *firebaseClasses = @[
-        @"FIRApp",
-        @"FIRAppCheck",
-        @"FIRAppCheckToken",
-        @"FIRAppCheckProvider",
-        @"FIRAppCheckProviderFactory",
-        @"FIRDeviceCheckProvider",
-        @"FIRAppAttestProvider",
-        @"FIRInstallations",
-        @"FIRAuth"
+        @"FIRApp", @"FIRAppCheck", @"FIRAppCheckToken",
+        @"FIRAppCheckProvider", @"FIRAppCheckProviderFactory",
+        @"FIRDeviceCheckProvider", @"FIRAppAttestProvider",
+        @"FIRInstallations", @"FIRAuth"
     ];
 
     for (NSString *name in firebaseClasses) {
@@ -143,43 +294,13 @@ static NSString *GKCreateReport(void) {
 
     GKAdd(r, @"");
 
-    GKAdd(r, @"4. FIREBASE APP CHECK API AVAILABILITY");
-    GKAdd(r, @"--------------------------------------");
-
-    Class appCheckClass = NSClassFromString(@"FIRAppCheck");
-
-    if (appCheckClass) {
-        SEL sharedSelector = NSSelectorFromString(@"appCheck");
-
-        GKAdd(r, [NSString stringWithFormat:
-            @"appCheck selector: %@",
-            [appCheckClass respondsToSelector:sharedSelector]
-                ? @"AVAILABLE" : @"NOT AVAILABLE"]);
-
-        SEL tokenSelector =
-            NSSelectorFromString(@"tokenForcingRefresh:completion:");
-
-        GKAdd(r, [NSString stringWithFormat:
-            @"Token request selector: %@",
-            [appCheckClass instancesRespondToSelector:tokenSelector]
-                ? @"AVAILABLE" : @"NOT AVAILABLE"]);
-    } else {
-        GKAdd(r, @"FIRAppCheck class unavailable.");
-    }
-
-    GKAdd(r, @"No App Check token requested or modified.");
-    GKAdd(r, @"");
-
-    GKAdd(r, @"5. STOREKIT CLASS AVAILABILITY");
+    GKAdd(r, @"6. STOREKIT CLASS AVAILABILITY");
     GKAdd(r, @"------------------------------");
 
     NSArray *storeClasses = @[
-        @"SKPaymentQueue",
-        @"SKReceiptRefreshRequest",
-        @"SKProductsRequest",
-        @"SKPaymentTransaction",
-        @"SKStorefront",
-        @"SKAppTransaction"
+        @"SKPaymentQueue", @"SKReceiptRefreshRequest",
+        @"SKProductsRequest", @"SKPaymentTransaction",
+        @"SKStorefront", @"SKAppTransaction"
     ];
 
     for (NSString *name in storeClasses) {
@@ -189,14 +310,12 @@ static NSString *GKCreateReport(void) {
 
     GKAdd(r, @"");
 
-    GKAdd(r, @"6. SECURITY CLASS AVAILABILITY");
+    GKAdd(r, @"7. SECURITY CLASS AVAILABILITY");
     GKAdd(r, @"------------------------------");
 
     NSArray *securityClasses = @[
-        @"DCDevice",
-        @"DCAppAttestService",
-        @"ASAuthorizationController",
-        @"IOSSecurityChecksProvider"
+        @"DCDevice", @"DCAppAttestService",
+        @"ASAuthorizationController", @"IOSSecurityChecksProvider"
     ];
 
     for (NSString *name in securityClasses) {
@@ -206,7 +325,7 @@ static NSString *GKCreateReport(void) {
 
     GKAdd(r, @"");
 
-    GKAdd(r, @"7. LOADED RELEVANT LIBRARIES");
+    GKAdd(r, @"8. LOADED RELEVANT LIBRARIES");
     GKAdd(r, @"----------------------------");
 
     uint32_t count = _dyld_image_count();
@@ -269,8 +388,7 @@ static UIWindow *GKWindow(void) {
             continue;
 
         for (UIWindow *window in ((UIWindowScene *)scene).windows) {
-            if (window.isKeyWindow)
-                return window;
+            if (window.isKeyWindow) return window;
         }
     }
 
@@ -288,7 +406,7 @@ static void GKShow(void) {
     UIViewController *top = GKTop(window.rootViewController);
 
     UIAlertController *alert =
-        [UIAlertController alertControllerWithTitle:@"GK Diagnostics v4"
+        [UIAlertController alertControllerWithTitle:@"GK Diagnostics v5"
             message:report
             preferredStyle:UIAlertControllerStyleAlert];
 
@@ -324,12 +442,15 @@ static void GKShow(void) {
 %ctor {
     @autoreleasepool {
         GKReceiptSnapshots = [NSMutableArray array];
+        GKNetworkEvents = [NSMutableArray array];
 
-        NSLog(@"[GKDiagnostics] Version 4 loaded.");
+        NSLog(@"[GKDiagnostics] Version 5 loaded.");
 
-        // Capture receipt state at several points during normal app use.
+        GKInstallNetworkMonitoring();
+
+        // Receipt metadata snapshots.
         NSArray *times = @[@3, @15, @30, @60];
-        
+
         for (NSNumber *seconds in times) {
             dispatch_after(
                 dispatch_time(DISPATCH_TIME_NOW,
@@ -342,9 +463,9 @@ static void GKShow(void) {
                 });
         }
 
-        // Show the collected report after the final snapshot.
+        // Allow time to attempt login before displaying the report.
         dispatch_after(
-            dispatch_time(DISPATCH_TIME_NOW, 63 * NSEC_PER_SEC),
+            dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_SEC),
             dispatch_get_main_queue(), ^{
                 GKShow();
             });
