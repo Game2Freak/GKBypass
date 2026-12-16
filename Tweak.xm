@@ -382,7 +382,7 @@ static NSString *GKCreateReport(void) {
     GKAdd(r, @"---------------------");
     GKAdd(r, @"Metadata only. Receipt contents NOT read.");
     GKAdd(r, @"Receipt refresh NOT requested.");
-    GKAdd(r, "");
+    GKAdd(r, @"");
 
     @synchronized (GKReceiptSnapshots) {
         for (NSString *s in GKReceiptSnapshots) GKAdd(r, s);
