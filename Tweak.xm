@@ -758,7 +758,7 @@ static void gkStartSamplingTimer(void) {
 
     gkAddEvent(@"INIT", [NSString stringWithFormat:@"GKAuthDiag V5.3 loaded (build %@)", GK_DIAG_BUILD_ID]);
     gkAddEvent(@"INIT", [NSString stringWithFormat:@"Bundle: %@",
-                         [[NSBundle mainBundle] bundleIdentifier] ?: @"<unknown>"]]);
+                         [[NSBundle mainBundle] bundleIdentifier] ?: @"<unknown>"]);
     gkAddEvent(@"INIT", [NSString stringWithFormat:@"Process: %@ PID %d",
                          [NSProcessInfo processInfo].processName,
                          [NSProcessInfo processInfo].processIdentifier]);
