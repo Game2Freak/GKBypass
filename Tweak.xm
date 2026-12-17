@@ -8,6 +8,7 @@
 static NSMutableString *GKReport;
 static NSObject *GKLock;
 static BOOL GKAlertVisible = NO;
+static NSString *GKLastPresentation = nil;
 
 static void GKLog(NSString *message)
 {
@@ -23,11 +24,11 @@ static void GKLog(NSString *message)
 
         NSString *line =
             [NSString stringWithFormat:
-             @"%@  %@\n", timestamp, message];
+                @"%@  %@\n", timestamp, message];
 
         [GKReport appendString:line];
 
-        NSLog(@"[GKAuthDiag V3] %@", message);
+        NSLog(@"[GKAuthDiag V4] %@", message);
     }
 }
 
@@ -36,7 +37,7 @@ static NSString *GKReportText(void)
     @synchronized (GKLock) {
 
         return [NSString stringWithFormat:
-            @"GK AUTH DIAGNOSTIC V3\n"
+            @"GK AUTH DIAGNOSTIC V4\n"
              "=====================\n\n%@",
              GKReport ?: @""];
     }
@@ -53,24 +54,33 @@ static UIViewController *GKTopController(
     if (!controller) return nil;
 
     if (controller.presentedViewController) {
+
         return GKTopController(
             controller.presentedViewController);
     }
 
     if ([controller isKindOfClass:
-         [UINavigationController class]]) {
+        [UINavigationController class]]) {
 
-        return GKTopController(
+        UIViewController *visible =
             ((UINavigationController *)controller)
-            .visibleViewController);
+                .visibleViewController;
+
+        if (visible) {
+            return GKTopController(visible);
+        }
     }
 
     if ([controller isKindOfClass:
-         [UITabBarController class]]) {
+        [UITabBarController class]]) {
 
-        return GKTopController(
+        UIViewController *selected =
             ((UITabBarController *)controller)
-            .selectedViewController);
+                .selectedViewController;
+
+        if (selected) {
+            return GKTopController(selected);
+        }
     }
 
     return controller;
@@ -84,7 +94,7 @@ static UIWindow *GKFindWindow(void)
     for (UIScene *scene in app.connectedScenes) {
 
         if (![scene isKindOfClass:
-             [UIWindowScene class]]) continue;
+            [UIWindowScene class]]) continue;
 
         if (scene.activationState !=
             UISceneActivationStateForegroundActive)
@@ -120,14 +130,14 @@ static void GKShowReport(void)
         if (!presenter) return;
 
         if ([presenter isKindOfClass:
-             [UIAlertController class]]) return;
+            [UIAlertController class]]) return;
 
         GKAlertVisible = YES;
 
         UIAlertController *alert =
             [UIAlertController
                 alertControllerWithTitle:
-                    @"GK Auth Diagnostic V3"
+                    @"GK Auth Diagnostic V4"
                 message:GKReportText()
                 preferredStyle:
                     UIAlertControllerStyleAlert];
@@ -244,6 +254,7 @@ static void GKLogReceiptMetadata(void)
         GKYesNo(receipt != nil)]);
 
     if (!receipt.path.length) {
+
         GKLog(@"Receipt path unavailable");
         return;
     }
@@ -262,7 +273,7 @@ static void GKLogReceiptMetadata(void)
 
     NSDictionary *attributes =
         [manager attributesOfItemAtPath:receipt.path
-                                 error:nil];
+                                 error:NULL];
 
     unsigned long long size =
         [attributes[NSFileSize] unsignedLongLongValue];
@@ -323,7 +334,7 @@ static void GKLogAppState(void)
 {
     UIApplicationState state =
         UIApplication.sharedApplication
-        .applicationState;
+            .applicationState;
 
     NSString *name = @"UNKNOWN";
 
@@ -346,13 +357,230 @@ static void GKLogAppState(void)
         @"Application state: %@", name]);
 }
 
+static NSString *GKSceneState(
+    UISceneActivationState state)
+{
+    switch (state) {
+
+        case UISceneActivationStateForegroundActive:
+            return @"FOREGROUND ACTIVE";
+
+        case UISceneActivationStateForegroundInactive:
+            return @"FOREGROUND INACTIVE";
+
+        case UISceneActivationStateBackground:
+            return @"BACKGROUND";
+
+        case UISceneActivationStateUnattached:
+            return @"UNATTACHED";
+
+        default:
+            return @"UNKNOWN";
+    }
+}
+
+static NSString *GKControllerName(
+    UIViewController *controller)
+{
+    if (!controller) return @"NONE";
+
+    return NSStringFromClass([controller class]);
+}
+
+static void GKLogPresentation(BOOL force)
+{
+    UIApplication *app =
+        UIApplication.sharedApplication;
+
+    NSMutableString *snapshot =
+        [[NSMutableString alloc] init];
+
+    [snapshot appendFormat:
+        @"Connected scenes: %lu\n",
+        (unsigned long)app.connectedScenes.count];
+
+    NSUInteger sceneIndex = 0;
+
+    for (UIScene *scene in app.connectedScenes) {
+
+        sceneIndex++;
+
+        [snapshot appendFormat:
+            @"Scene %lu state: %@\n",
+            (unsigned long)sceneIndex,
+            GKSceneState(scene.activationState)];
+
+        if (![scene isKindOfClass:
+            [UIWindowScene class]]) continue;
+
+        UIWindowScene *windowScene =
+            (UIWindowScene *)scene;
+
+        [snapshot appendFormat:
+            @"Scene windows: %lu\n",
+            (unsigned long)windowScene.windows.count];
+
+        NSUInteger windowIndex = 0;
+
+        for (UIWindow *window in windowScene.windows) {
+
+            windowIndex++;
+
+            UIViewController *root =
+                window.rootViewController;
+
+            UIViewController *top =
+                GKTopController(root);
+
+            [snapshot appendFormat:
+                @"Window %lu:\n",
+                (unsigned long)windowIndex];
+
+            [snapshot appendFormat:
+                @"  Key window: %@\n",
+                GKYesNo(window.isKeyWindow)];
+
+            [snapshot appendFormat:
+                @"  Hidden: %@\n",
+                GKYesNo(window.hidden)];
+
+            [snapshot appendFormat:
+                @"  Alpha: %.2f\n",
+                window.alpha];
+
+            [snapshot appendFormat:
+                @"  Window level: %.2f\n",
+                window.windowLevel];
+
+            [snapshot appendFormat:
+                @"  Root controller: %@\n",
+                GKControllerName(root)];
+
+            [snapshot appendFormat:
+                @"  Top controller: %@\n",
+                GKControllerName(top)];
+
+            [snapshot appendFormat:
+                @"  Root view loaded: %@\n",
+                GKYesNo(root.isViewLoaded)];
+
+            [snapshot appendFormat:
+                @"  Top view loaded: %@\n",
+                GKYesNo(top.isViewLoaded)];
+
+            [snapshot appendFormat:
+                @"  Top view attached: %@\n",
+                GKYesNo(
+                    top.isViewLoaded &&
+                    top.viewIfLoaded.window != nil)];
+
+            [snapshot appendFormat:
+                @"  Root presenting: %@\n",
+                GKControllerName(
+                    root.presentedViewController)];
+
+            [snapshot appendFormat:
+                @"  Top being presented: %@\n",
+                GKYesNo(top.isBeingPresented)];
+
+            [snapshot appendFormat:
+                @"  Top being dismissed: %@\n",
+                GKYesNo(top.isBeingDismissed)];
+        }
+    }
+
+    UIWindow *keyWindow = GKFindWindow();
+
+    [snapshot appendFormat:
+        @"Active key window available: %@\n",
+        GKYesNo(keyWindow != nil)];
+
+    if (!force &&
+        [GKLastPresentation isEqualToString:snapshot]) {
+
+        return;
+    }
+
+    GKLastPresentation = [snapshot copy];
+
+    GKLog(@"");
+    GKLog(@"6. PRESENTATION ENVIRONMENT");
+    GKLog(@"---------------------------");
+
+    GKLog(snapshot);
+}
+
+static void GKLogAuthenticationAPI(void)
+{
+    GKLog(@"");
+    GKLog(@"7. AUTHENTICATION API AVAILABILITY");
+    GKLog(@"----------------------------------");
+
+    Class cls =
+        NSClassFromString(
+            @"ASWebAuthenticationSession");
+
+    NSArray *selectors = @[
+
+        @"initWithURL:callbackURLScheme:completionHandler:",
+
+        @"initWithURL:callback:completionHandler:",
+
+        @"start",
+
+        @"cancel",
+
+        @"presentationContextProvider",
+
+        @"setPresentationContextProvider:",
+
+        @"prefersEphemeralWebBrowserSession"
+    ];
+
+    for (NSString *name in selectors) {
+
+        SEL selector =
+            NSSelectorFromString(name);
+
+        BOOL available =
+            cls &&
+            [cls instancesRespondToSelector:selector];
+
+        GKLog([NSString stringWithFormat:
+            @"%@: %@",
+            name,
+            available ? @"AVAILABLE" : @"UNAVAILABLE"]);
+    }
+
+    GKLog(@"API availability checked only");
+    GKLog(@"No authentication methods invoked");
+    GKLog(@"No authentication methods modified");
+    GKLog(@"No credentials or tokens collected");
+}
+
 static void GKMonitorLifecycle(void)
 {
     NSArray *notifications = @[
+
         UIApplicationDidBecomeActiveNotification,
+
         UIApplicationWillResignActiveNotification,
+
         UIApplicationDidEnterBackgroundNotification,
-        UIApplicationWillEnterForegroundNotification
+
+        UIApplicationWillEnterForegroundNotification,
+
+        UISceneDidActivateNotification,
+
+        UISceneWillDeactivateNotification,
+
+        UIWindowDidBecomeKeyNotification,
+
+        UIWindowDidResignKeyNotification,
+
+        UIWindowDidBecomeVisibleNotification,
+
+        UIWindowDidBecomeHiddenNotification
     ];
 
     for (NSString *name in notifications) {
@@ -368,10 +596,41 @@ static void GKMonitorLifecycle(void)
                     notification.name]);
 
                 GKLogAppState();
+
+                GKLogPresentation(NO);
             }];
     }
 
     GKLog(@"Lifecycle monitoring enabled");
+    GKLog(@"Scene monitoring enabled");
+    GKLog(@"Window monitoring enabled");
+}
+
+static void GKSchedulePresentationChecks(void)
+{
+    GKLog(@"Presentation sampling enabled");
+    GKLog(@"Sampling every 0.5 seconds for 15 seconds");
+    GKLog(@"Unchanged snapshots omitted");
+
+    for (NSUInteger i = 1; i <= 30; i++) {
+
+        double delay = i * 0.5;
+
+        dispatch_after(
+            dispatch_time(
+                DISPATCH_TIME_NOW,
+                (int64_t)(delay * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+
+                GKLogPresentation(NO);
+
+                if (i == 30) {
+
+                    GKLog(
+                        @"15-second presentation sampling complete");
+                }
+            });
+    }
 }
 
 static void GKScheduleReports(void)
@@ -400,9 +659,13 @@ static void GKScheduleReports(void)
 
                 GKLogReceiptMetadata();
 
+                GKLogPresentation(YES);
+
                 if (interval.integerValue == 60) {
 
                     GKLogClassAvailability();
+
+                    GKLogAuthenticationAPI();
 
                     GKLog(@"");
                     GKLog(@"60-second monitoring complete");
@@ -422,9 +685,10 @@ static void GKScheduleReports(void)
         GKReport =
             [[NSMutableString alloc] init];
 
-        GKLog(@"GKAuthDiag V3 LOADED");
+        GKLog(@"GKAuthDiag V4 LOADED");
         GKLog(@"Tweak status: RUNNING");
         GKLog(@"Cumulative diagnostic mode");
+        GKLog(@"Passive presentation monitoring");
 
         dispatch_async(
             dispatch_get_main_queue(), ^{
@@ -444,6 +708,12 @@ static void GKScheduleReports(void)
                 GKMonitorLifecycle();
 
                 GKLogAppState();
+
+                GKLogPresentation(YES);
+
+                GKLogAuthenticationAPI();
+
+                GKSchedulePresentationChecks();
 
                 GKScheduleReports();
             });
