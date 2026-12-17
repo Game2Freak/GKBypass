@@ -1,4 +1,4 @@
-TARGET := iphone:clang:latest:15.0
+TARGET := iphone:clang:latest:17.4
 ARCHS := arm64
 INSTALL_TARGET_PROCESSES := companionApp
 
