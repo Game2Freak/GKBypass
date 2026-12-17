@@ -3,206 +3,449 @@
 #import <UIKit/UIKit.h>
 #import <AuthenticationServices/AuthenticationServices.h>
 #import <objc/runtime.h>
+#import <dispatch/dispatch.h>
 
 static NSMutableString *GKReport;
-static BOOL GKReportShown = NO;
+static NSObject *GKLock;
+static BOOL GKAlertVisible = NO;
 
 static void GKLog(NSString *message)
 {
-    @synchronized (GKReport) {
-        if (!GKReport) {
-            GKReport = [NSMutableString new];
-        }
+    @synchronized (GKLock) {
 
-        NSDateFormatter *formatter = [NSDateFormatter new];
+        NSDateFormatter *formatter =
+            [[NSDateFormatter alloc] init];
+
         formatter.dateFormat = @"HH:mm:ss.SSS";
 
-        NSString *timestamp = [formatter stringFromDate:[NSDate date]];
-        NSString *line = [NSString stringWithFormat:@"%@  %@\n", timestamp, message];
+        NSString *timestamp =
+            [formatter stringFromDate:[NSDate date]];
+
+        NSString *line =
+            [NSString stringWithFormat:
+             @"%@  %@\n", timestamp, message];
 
         [GKReport appendString:line];
-        NSLog(@"[GKAuthDiag V2] %@", message);
+
+        NSLog(@"[GKAuthDiag V3] %@", message);
     }
 }
 
 static NSString *GKReportText(void)
 {
-    @synchronized (GKReport) {
+    @synchronized (GKLock) {
+
         return [NSString stringWithFormat:
-                @"GK AUTH DIAGNOSTIC V2\n=====================\n\n%@",
-                GKReport ?: @""];
+            @"GK AUTH DIAGNOSTIC V3\n"
+             "=====================\n\n%@",
+             GKReport ?: @""];
     }
 }
 
-static UIViewController *GKTopViewController(UIViewController *controller)
+static NSString *GKYesNo(BOOL value)
 {
-    while (controller.presentedViewController) {
-        controller = controller.presentedViewController;
+    return value ? @"YES" : @"NO";
+}
+
+static UIViewController *GKTopController(
+    UIViewController *controller)
+{
+    if (!controller) return nil;
+
+    if (controller.presentedViewController) {
+        return GKTopController(
+            controller.presentedViewController);
     }
 
-    if ([controller isKindOfClass:[UINavigationController class]]) {
-        return GKTopViewController(
-            ((UINavigationController *)controller).visibleViewController
-        );
+    if ([controller isKindOfClass:
+         [UINavigationController class]]) {
+
+        return GKTopController(
+            ((UINavigationController *)controller)
+            .visibleViewController);
     }
 
-    if ([controller isKindOfClass:[UITabBarController class]]) {
-        return GKTopViewController(
-            ((UITabBarController *)controller).selectedViewController
-        );
+    if ([controller isKindOfClass:
+         [UITabBarController class]]) {
+
+        return GKTopController(
+            ((UITabBarController *)controller)
+            .selectedViewController);
     }
 
     return controller;
 }
 
+static UIWindow *GKFindWindow(void)
+{
+    UIApplication *app =
+        UIApplication.sharedApplication;
+
+    for (UIScene *scene in app.connectedScenes) {
+
+        if (![scene isKindOfClass:
+             [UIWindowScene class]]) continue;
+
+        if (scene.activationState !=
+            UISceneActivationStateForegroundActive)
+            continue;
+
+        UIWindowScene *windowScene =
+            (UIWindowScene *)scene;
+
+        for (UIWindow *window in windowScene.windows) {
+
+            if (window.isKeyWindow) {
+                return window;
+            }
+        }
+    }
+
+    return nil;
+}
+
 static void GKShowReport(void)
 {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (GKReportShown) return;
 
-        UIApplication *app = UIApplication.sharedApplication;
-        UIWindow *window = nil;
+        if (GKAlertVisible) return;
 
-        for (UIWindow *candidate in app.windows) {
-            if (candidate.isKeyWindow) {
-                window = candidate;
-                break;
-            }
-        }
+        UIWindow *window = GKFindWindow();
 
         if (!window.rootViewController) return;
 
         UIViewController *presenter =
-            GKTopViewController(window.rootViewController);
+            GKTopController(window.rootViewController);
 
-        if (presenter.presentedViewController) return;
+        if (!presenter) return;
 
-        GKReportShown = YES;
+        if ([presenter isKindOfClass:
+             [UIAlertController class]]) return;
+
+        GKAlertVisible = YES;
 
         UIAlertController *alert =
-            [UIAlertController alertControllerWithTitle:@"GK Auth Diagnostic V2"
-                                                message:GKReportText()
-                                         preferredStyle:UIAlertControllerStyleAlert];
+            [UIAlertController
+                alertControllerWithTitle:
+                    @"GK Auth Diagnostic V3"
+                message:GKReportText()
+                preferredStyle:
+                    UIAlertControllerStyleAlert];
 
         [alert addAction:
-         [UIAlertAction actionWithTitle:@"Copy report"
-                                  style:UIAlertActionStyleDefault
-                                handler:^(UIAlertAction *action) {
-            UIPasteboard.generalPasteboard.string = GKReportText();
-        }]];
+            [UIAlertAction
+                actionWithTitle:@"Copy report"
+                style:UIAlertActionStyleDefault
+                handler:^(UIAlertAction *action) {
+
+                    UIPasteboard.generalPasteboard.string =
+                        GKReportText();
+
+                    GKAlertVisible = NO;
+                }]];
 
         [alert addAction:
-         [UIAlertAction actionWithTitle:@"Close"
-                                  style:UIAlertActionStyleCancel
-                                handler:nil]];
+            [UIAlertAction
+                actionWithTitle:@"Close"
+                style:UIAlertActionStyleCancel
+                handler:^(UIAlertAction *action) {
 
-        [presenter presentViewController:alert animated:YES completion:nil];
+                    GKAlertVisible = NO;
+                }]];
+
+        [presenter
+            presentViewController:alert
+            animated:YES
+            completion:nil];
     });
 }
 
-%hook ASWebAuthenticationSession
-
-- (instancetype)initWithURL:(NSURL *)URL
-          callbackURLScheme:(NSString *)callbackURLScheme
-          completionHandler:(void (^)(NSURL *, NSError *))completionHandler
+static void GKLogAppInformation(void)
 {
-    GKLog(@"ASWebAuthenticationSession INITIALISED");
+    GKLog(@"");
+    GKLog(@"1. APPLICATION INFORMATION");
+    GKLog(@"--------------------------");
 
-    if (URL.host) {
-        GKLog([NSString stringWithFormat:@"Authentication host: %@", URL.host]);
-    }
-
-    if (callbackURLScheme.length) {
-        GKLog([NSString stringWithFormat:
-               @"Expected callback scheme: %@", callbackURLScheme]);
-    }
-
-    void (^wrappedCompletion)(NSURL *, NSError *) =
-    ^(NSURL *callbackURL, NSError *error) {
-
-        GKLog(@"AUTHENTICATION COMPLETION CALLBACK FIRED");
-
-        if (callbackURL) {
-            GKLog(@"Callback URL received: YES");
-
-            if (callbackURL.scheme) {
-                GKLog([NSString stringWithFormat:
-                       @"Callback scheme: %@", callbackURL.scheme]);
-            }
-
-            if (callbackURL.host) {
-                GKLog([NSString stringWithFormat:
-                       @"Callback host: %@", callbackURL.host]);
-            }
-        } else {
-            GKLog(@"Callback URL received: NO");
-        }
-
-        if (error) {
-            GKLog(@"Authentication returned an error");
-
-            GKLog([NSString stringWithFormat:
-                   @"Error domain: %@", error.domain ?: @"(none)"]);
-
-            GKLog([NSString stringWithFormat:
-                   @"Error code: %ld", (long)error.code]);
-        } else {
-            GKLog(@"Authentication error: NONE");
-        }
-
-        if (completionHandler) {
-            completionHandler(callbackURL, error);
-        }
-
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                     (int64_t)(1 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            GKShowReport();
-        });
-    };
-
-    return %orig(URL, callbackURLScheme, wrappedCompletion);
-}
-
-- (BOOL)start
-{
-    GKLog(@"ASWebAuthenticationSession START CALLED");
-
-    BOOL result = %orig;
+    NSBundle *bundle = NSBundle.mainBundle;
 
     GKLog([NSString stringWithFormat:
-           @"Authentication session start returned: %@",
-           result ? @"YES" : @"NO"]);
+        @"Process name: %@",
+        NSProcessInfo.processInfo.processName]);
 
-    return result;
+    GKLog([NSString stringWithFormat:
+        @"Bundle identifier: %@",
+        bundle.bundleIdentifier ?: @"UNKNOWN"]);
+
+    GKLog([NSString stringWithFormat:
+        @"App version: %@",
+        bundle.infoDictionary[
+            @"CFBundleShortVersionString"] ?: @"UNKNOWN"]);
+
+    GKLog([NSString stringWithFormat:
+        @"Build number: %@",
+        bundle.infoDictionary[
+            @"CFBundleVersion"] ?: @"UNKNOWN"]);
+
+    GKLog([NSString stringWithFormat:
+        @"iOS version: %@",
+        UIDevice.currentDevice.systemVersion]);
+
+    GKLog([NSString stringWithFormat:
+        @"Executable: %@",
+        bundle.executablePath ?: @"UNKNOWN"]);
+
+    GKLog([NSString stringWithFormat:
+        @"Bundle path: %@",
+        bundle.bundlePath ?: @"UNKNOWN"]);
 }
 
-- (void)cancel
+static void GKLogRegisteredSchemes(void)
 {
-    GKLog(@"ASWebAuthenticationSession CANCEL CALLED");
-    %orig;
+    GKLog(@"");
+    GKLog(@"2. REGISTERED URL SCHEMES");
+    GKLog(@"-------------------------");
+
+    NSArray *types =
+        NSBundle.mainBundle.infoDictionary[
+            @"CFBundleURLTypes"];
+
+    NSUInteger count = 0;
+
+    for (NSDictionary *type in types) {
+
+        NSArray *schemes =
+            type[@"CFBundleURLSchemes"];
+
+        for (NSString *scheme in schemes) {
+
+            GKLog([NSString stringWithFormat:
+                @"Registered scheme: %@", scheme]);
+
+            count++;
+        }
+    }
+
+    GKLog([NSString stringWithFormat:
+        @"Total registered schemes: %lu",
+        (unsigned long)count]);
 }
 
-%end
+static void GKLogReceiptMetadata(void)
+{
+    GKLog(@"");
+    GKLog(@"3. RECEIPT METADATA");
+    GKLog(@"-------------------");
+
+    NSURL *receipt =
+        NSBundle.mainBundle.appStoreReceiptURL;
+
+    GKLog([NSString stringWithFormat:
+        @"Receipt URL available: %@",
+        GKYesNo(receipt != nil)]);
+
+    if (!receipt.path.length) {
+        GKLog(@"Receipt path unavailable");
+        return;
+    }
+
+    NSFileManager *manager =
+        NSFileManager.defaultManager;
+
+    BOOL directory = NO;
+
+    BOOL exists =
+        [manager fileExistsAtPath:receipt.path
+                     isDirectory:&directory];
+
+    BOOL readable =
+        [manager isReadableFileAtPath:receipt.path];
+
+    NSDictionary *attributes =
+        [manager attributesOfItemAtPath:receipt.path
+                                 error:nil];
+
+    unsigned long long size =
+        [attributes[NSFileSize] unsignedLongLongValue];
+
+    GKLog([NSString stringWithFormat:
+        @"Receipt file exists: %@",
+        GKYesNo(exists)]);
+
+    GKLog([NSString stringWithFormat:
+        @"Readable: %@",
+        GKYesNo(readable)]);
+
+    GKLog([NSString stringWithFormat:
+        @"Regular file: %@",
+        GKYesNo([attributes[NSFileType]
+            isEqualToString:NSFileTypeRegular])]);
+
+    GKLog([NSString stringWithFormat:
+        @"File size: %llu bytes", size]);
+
+    GKLog(@"Receipt contents NOT read");
+    GKLog(@"Receipt refresh NOT requested");
+}
+
+static void GKLogClassAvailability(void)
+{
+    GKLog(@"");
+    GKLog(@"4. RUNTIME CLASS AVAILABILITY");
+    GKLog(@"-----------------------------");
+
+    NSArray *classes = @[
+        @"ASWebAuthenticationSession",
+        @"ASWebAuthenticationSessionCallback",
+        @"WKWebView",
+        @"SFSafariViewController",
+        @"FIRApp",
+        @"FIRAppCheck",
+        @"FIRAppCheckToken",
+        @"FIRDeviceCheckProvider",
+        @"FIRAppAttestProvider",
+        @"FIRInstallations",
+        @"FIRAuth",
+        @"DCAppAttestService"
+    ];
+
+    for (NSString *name in classes) {
+
+        Class cls = NSClassFromString(name);
+
+        GKLog([NSString stringWithFormat:
+            @"%@: %@",
+            name,
+            cls ? @"FOUND" : @"NOT FOUND"]);
+    }
+}
+
+static void GKLogAppState(void)
+{
+    UIApplicationState state =
+        UIApplication.sharedApplication
+        .applicationState;
+
+    NSString *name = @"UNKNOWN";
+
+    switch (state) {
+
+        case UIApplicationStateActive:
+            name = @"ACTIVE";
+            break;
+
+        case UIApplicationStateInactive:
+            name = @"INACTIVE";
+            break;
+
+        case UIApplicationStateBackground:
+            name = @"BACKGROUND";
+            break;
+    }
+
+    GKLog([NSString stringWithFormat:
+        @"Application state: %@", name]);
+}
+
+static void GKMonitorLifecycle(void)
+{
+    NSArray *notifications = @[
+        UIApplicationDidBecomeActiveNotification,
+        UIApplicationWillResignActiveNotification,
+        UIApplicationDidEnterBackgroundNotification,
+        UIApplicationWillEnterForegroundNotification
+    ];
+
+    for (NSString *name in notifications) {
+
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:name
+            object:nil
+            queue:NSOperationQueue.mainQueue
+            usingBlock:^(NSNotification *notification) {
+
+                GKLog([NSString stringWithFormat:
+                    @"Lifecycle event: %@",
+                    notification.name]);
+
+                GKLogAppState();
+            }];
+    }
+
+    GKLog(@"Lifecycle monitoring enabled");
+}
+
+static void GKScheduleReports(void)
+{
+    NSArray *intervals = @[
+        @5, @15, @30, @60
+    ];
+
+    for (NSNumber *interval in intervals) {
+
+        dispatch_after(
+            dispatch_time(
+                DISPATCH_TIME_NOW,
+                (int64_t)(
+                    interval.doubleValue *
+                    NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+
+                GKLog(@"");
+
+                GKLog([NSString stringWithFormat:
+                    @"--- %@ SECOND CHECKPOINT ---",
+                    interval]);
+
+                GKLogAppState();
+
+                GKLogReceiptMetadata();
+
+                if (interval.integerValue == 60) {
+
+                    GKLogClassAvailability();
+
+                    GKLog(@"");
+                    GKLog(@"60-second monitoring complete");
+
+                    GKShowReport();
+                }
+            });
+    }
+}
 
 %ctor
 {
     @autoreleasepool {
-        GKLog(@"GKAuthDiag V2 LOADED");
 
-        GKLog([NSString stringWithFormat:
-               @"Process name: %@", NSProcessInfo.processInfo.processName]);
+        GKLock = [[NSObject alloc] init];
 
-        GKLog([NSString stringWithFormat:
-               @"Bundle identifier: %@",
-               NSBundle.mainBundle.bundleIdentifier ?: @"(unknown)"]);
+        GKReport =
+            [[NSMutableString alloc] init];
 
-        GKLog(@"Monitoring ASWebAuthenticationSession completion...");
+        GKLog(@"GKAuthDiag V3 LOADED");
+        GKLog(@"Tweak status: RUNNING");
+        GKLog(@"Cumulative diagnostic mode");
 
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                     (int64_t)(12 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            GKShowReport();
-        });
+        dispatch_async(
+            dispatch_get_main_queue(), ^{
+
+                GKLogAppInformation();
+
+                GKLogRegisteredSchemes();
+
+                GKLogReceiptMetadata();
+
+                GKLogClassAvailability();
+
+                GKLog(@"");
+                GKLog(@"5. LIFECYCLE MONITORING");
+                GKLog(@"-----------------------");
+
+                GKMonitorLifecycle();
+
+                GKLogAppState();
+
+                GKScheduleReports();
+            });
     }
 }
