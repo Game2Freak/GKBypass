@@ -10,9 +10,16 @@
 
 static NSMutableArray *GKNetworkEvents;
 static NSMutableArray *GKReceiptSnapshots;
+static NSMutableArray *GKSecurityEvents;
 
 static IMP GKOriginalRequestTask = NULL;
 static IMP GKOriginalURLTask = NULL;
+static IMP GKOriginalSecurityCheck = NULL;
+
+static BOOL GKSecurityHookInstalled = NO;
+static NSString *GKSecuritySignature = @"Not inspected";
+static NSString *GKSecurityReturnType = @"Unknown";
+static NSUInteger GKSecurityArgumentCount = 0;
 
 static void GKAdd(NSMutableString *r, NSString *s) {
     [r appendFormat:@"%@\n", s ?: @"Unknown"];
@@ -26,6 +33,12 @@ static NSString *GKClassStatus(NSString *name) {
     return NSClassFromString(name) ? @"FOUND" : @"NOT FOUND";
 }
 
+static NSString *GKTime(void) {
+    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+    formatter.dateFormat = @"HH:mm:ss.SSS";
+    return [formatter stringFromDate:[NSDate date]];
+}
+
 static NSString *GKAppState(void) {
     switch ([UIApplication sharedApplication].applicationState) {
         case UIApplicationStateActive: return @"ACTIVE";
@@ -35,17 +48,10 @@ static NSString *GKAppState(void) {
     }
 }
 
-static NSString *GKTime(void) {
-    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
-    formatter.dateFormat = @"HH:mm:ss.SSS";
-    return [formatter stringFromDate:[NSDate date]];
-}
-
 // --------------------------------------------------
-// FIREBASE URL OPERATION
-// Only records an allow-listed operation name.
-// Never records project IDs, app IDs, query strings,
-// tokens, headers or request bodies.
+// FIREBASE APP CHECK OPERATION
+// Only allow-listed operation names are recorded.
+// No IDs, query strings, tokens, headers or bodies.
 // --------------------------------------------------
 
 static NSString *GKSafeOperation(NSURL *url) {
@@ -80,7 +86,7 @@ static NSString *GKSafeOperation(NSURL *url) {
 
 // --------------------------------------------------
 // RECEIPT METADATA ONLY
-// Does not read receipt contents or request a refresh.
+// Does not read receipt contents or request refresh.
 // --------------------------------------------------
 
 static void GKCaptureReceipt(NSString *label) {
@@ -106,7 +112,7 @@ static void GKCaptureReceipt(NSString *label) {
     }
 
     NSString *entry = [NSString stringWithFormat:
-        @"[%@] App state: %@ | Receipt URL: %@ | Exists: %@ | "
+        @"[%@] State: %@ | Receipt URL: %@ | Exists: %@ | "
          "Regular: %@ | Readable: %@ | Size: %llu bytes",
         label, GKAppState(), GKBool(url != nil),
         GKBool(exists), GKBool(regular), GKBool(readable), size
@@ -121,8 +127,8 @@ static void GKCaptureReceipt(NSString *label) {
 
 // --------------------------------------------------
 // NETWORK EVENT RECORDING
-// Records host, method, App Check operation,
-// HTTP status and transport error metadata only.
+// Host, method, allow-listed operation, status and
+// transport error metadata only.
 // --------------------------------------------------
 
 static void GKRecordNetwork(
@@ -153,7 +159,7 @@ static void GKRecordNetwork(
     }
 
     NSString *event = [NSString stringWithFormat:
-        @"[%@] %@\nHost: %@\nMethod: %@\nApp Check operation: %@\n%@\n%@",
+        @"[%@] %@ | Host: %@ | Method: %@ | Operation: %@ | %@ | %@",
         GKTime(), source, host, method, operation, status, errorText
     ];
 
@@ -243,83 +249,142 @@ static void GKInstallNetworkHooks(void) {
 }
 
 // --------------------------------------------------
-// READ-ONLY SECURITY RUNTIME INSPECTION
-// Enumerates matching class and method names.
-// Does not invoke or modify security methods.
+// SECURITY METHOD OBSERVATION
+//
+// Target:
+// companionApp.IOSSecurityChecksProvider
+// passesSecurityChecks
+//
+// The observer calls the original method and returns
+// its original result unchanged.
+//
+// It only installs for a zero-argument BOOL method.
+// Any other signature is reported, not hooked.
 // --------------------------------------------------
 
-static NSString *GKInspectSecurityRuntime(void) {
-    NSMutableString *result = [NSMutableString string];
+static void GKRecordSecurityCall(BOOL result) {
+    NSString *event = [NSString stringWithFormat:
+        @"[%@] passesSecurityChecks CALLED | Genuine return value: %@",
+        GKTime(), GKBool(result)];
 
-    int count = objc_getClassList(NULL, 0);
-
-    if (count <= 0) {
-        return @"Could not enumerate Objective-C classes.";
+    @synchronized (GKSecurityEvents) {
+        [GKSecurityEvents addObject:event];
     }
 
-    Class *classes = (__unsafe_unretained Class *)
-        calloc((size_t)count, sizeof(Class));
+    NSLog(@"[GKDiagnostics] %@", event);
+}
 
-    if (!classes) return @"Could not allocate class list.";
+static BOOL GKObservedSecurityCheck(id self, SEL cmd) {
+    typedef BOOL (*OriginalFunction)(id, SEL);
 
-    count = objc_getClassList(classes, count);
+    OriginalFunction original =
+        (OriginalFunction)GKOriginalSecurityCheck;
 
-    NSUInteger matches = 0;
+    BOOL genuineResult = original(self, cmd);
 
-    for (int i = 0; i < count; i++) {
-        Class cls = classes[i];
-        if (!cls) continue;
+    GKRecordSecurityCall(genuineResult);
 
-        NSString *className =
-            NSStringFromClass(cls);
+    // Return the original result without changing it.
+    return genuineResult;
+}
 
-        NSString *lower =
-            className.lowercaseString;
+static signed char GKObservedSecurityCheckChar(id self, SEL cmd) {
+    typedef signed char (*OriginalFunction)(id, SEL);
 
-        BOOL relevant =
-            [lower containsString:@"securitychecksprovider"] ||
-            [lower containsString:@"securitycheck"] ||
-            [lower containsString:@"gkssecurity"] ||
-            [lower containsString:@"iossecurity"];
+    OriginalFunction original =
+        (OriginalFunction)GKOriginalSecurityCheck;
 
-        if (!relevant) continue;
+    signed char genuineResult = original(self, cmd);
 
-        matches++;
+    GKRecordSecurityCall(genuineResult != 0);
 
-        GKAdd(result, [NSString stringWithFormat:
-            @"Class: %@", className]);
+    // Return the original result without changing it.
+    return genuineResult;
+}
 
-        unsigned int methodCount = 0;
-        Method *methods = class_copyMethodList(cls, &methodCount);
+static void GKInspectSecurityMethod(void) {
+    NSString *className =
+        @"companionApp.IOSSecurityChecksProvider";
 
-        for (unsigned int j = 0; j < methodCount; j++) {
-            SEL selector = method_getName(methods[j]);
-            NSString *selectorName =
-                NSStringFromSelector(selector);
+    NSString *selectorName = @"passesSecurityChecks";
 
-            NSString *selectorLower =
-                selectorName.lowercaseString;
+    Class cls = NSClassFromString(className);
 
-            if ([selectorLower containsString:@"security"] ||
-                [selectorLower containsString:@"check"] ||
-                [selectorLower containsString:@"pass"]) {
-                GKAdd(result, [NSString stringWithFormat:
-                    @"  Method: %@", selectorName]);
-            }
-        }
-
-        free(methods);
-        GKAdd(result, @"");
+    if (!cls) {
+        GKSecuritySignature = @"Target class not found";
+        NSLog(@"[GKDiagnostics] %@", GKSecuritySignature);
+        return;
     }
 
-    free(classes);
+    SEL selector = NSSelectorFromString(selectorName);
+    Method method = class_getInstanceMethod(cls, selector);
 
-    if (matches == 0) {
-        return @"No matching Objective-C security classes found. "
-               "This does not rule out Swift-only or native implementations.";
+    if (!method) {
+        GKSecuritySignature =
+            @"Target instance method not found";
+
+        NSLog(@"[GKDiagnostics] %@", GKSecuritySignature);
+        return;
     }
 
-    return result;
+    GKSecurityArgumentCount =
+        method_getNumberOfArguments(method);
+
+    char *returnType = method_copyReturnType(method);
+
+    NSString *returnEncoding =
+        returnType ? [NSString stringWithUTF8String:returnType] : @"Unknown";
+
+    if (returnType) free(returnType);
+
+    GKSecurityReturnType = returnEncoding;
+
+    const char *encoding = method_getTypeEncoding(method);
+
+    GKSecuritySignature = [NSString stringWithFormat:
+        @"Class: %@ | Selector: %@ | Encoding: %s | "
+         "Return type: %@ | Argument count: %lu",
+        className,
+        selectorName,
+        encoding ?: "Unknown",
+        returnEncoding,
+        (unsigned long)GKSecurityArgumentCount
+    ];
+
+    NSLog(@"[GKDiagnostics] Security method: %@", GKSecuritySignature);
+
+    // Objective-C instance methods have self and _cmd:
+    // exactly two arguments when no explicit arguments exist.
+    if (GKSecurityArgumentCount != 2) {
+        NSLog(@"[GKDiagnostics] Not hooking: method has explicit arguments.");
+        return;
+    }
+
+    // Only accept the standard Objective-C Boolean encodings.
+    if (![returnEncoding isEqualToString:@"B"] &&
+        ![returnEncoding isEqualToString:@"c"]) {
+        NSLog(@"[GKDiagnostics] Not hooking: return type is not a recognised BOOL encoding.");
+        return;
+    }
+
+    IMP original = method_getImplementation(method);
+
+    if (!original) {
+        NSLog(@"[GKDiagnostics] Not hooking: original implementation unavailable.");
+        return;
+    }
+
+    GKOriginalSecurityCheck = original;
+
+    IMP observer = [returnEncoding isEqualToString:@"B"]
+        ? (IMP)GKObservedSecurityCheck
+        : (IMP)GKObservedSecurityCheckChar;
+
+    method_setImplementation(method, observer);
+
+    GKSecurityHookInstalled = YES;
+
+    NSLog(@"[GKDiagnostics] Read-only security observer installed.");
 }
 
 // --------------------------------------------------
@@ -331,7 +396,7 @@ static NSString *GKCreateReport(void) {
     NSBundle *bundle = [NSBundle mainBundle];
     NSDictionary *info = bundle.infoDictionary;
 
-    GKAdd(r, @"GK DIAGNOSTIC REPORT - VERSION 8");
+    GKAdd(r, @"GK DIAGNOSTIC REPORT - VERSION 9");
     GKAdd(r, @"=================================");
     GKAdd(r, [NSString stringWithFormat:@"Report time: %@", GKTime()]);
     GKAdd(r, @"");
@@ -362,12 +427,37 @@ static NSString *GKCreateReport(void) {
     }
 
     GKAdd(r, @"");
-    GKAdd(r, @"3. NETWORK EVENTS");
-    GKAdd(r, @"-----------------");
-    GKAdd(r, @"Only hostname, method, status and limited error metadata recorded.");
-    GKAdd(r, @"No credentials, tokens, cookies, headers or bodies collected.");
-    GKAdd(r, @"Requests and responses are not intentionally modified.");
+    GKAdd(r, @"3. SECURITY METHOD");
+    GKAdd(r, @"------------------");
+    GKAdd(r, GKSecuritySignature);
+    GKAdd(r, [NSString stringWithFormat:
+        @"Argument count: %lu",
+        (unsigned long)GKSecurityArgumentCount]);
+    GKAdd(r, [NSString stringWithFormat:
+        @"Observer installed: %@",
+        GKBool(GKSecurityHookInstalled)]);
+    GKAdd(r, @"Original implementation and return value are preserved.");
+
+    @synchronized (GKSecurityEvents) {
+        if (GKSecurityEvents.count == 0) {
+            GKAdd(r, @"Method calls observed: ZERO");
+            GKAdd(r, @"This means no calls were captured during the observation period.");
+        } else {
+            GKAdd(r, [NSString stringWithFormat:
+                @"Method calls observed: %lu",
+                (unsigned long)GKSecurityEvents.count]);
+
+            for (NSString *event in GKSecurityEvents) {
+                GKAdd(r, event);
+            }
+        }
+    }
+
     GKAdd(r, @"");
+    GKAdd(r, @"4. NETWORK EVENTS");
+    GKAdd(r, @"-----------------");
+    GKAdd(r, @"Only host, method, allow-listed operation, status and limited error metadata recorded.");
+    GKAdd(r, @"No credentials, tokens, cookies, headers or bodies collected.");
 
     @synchronized (GKNetworkEvents) {
         if (GKNetworkEvents.count == 0) {
@@ -375,18 +465,11 @@ static NSString *GKCreateReport(void) {
         } else {
             for (NSString *event in GKNetworkEvents) {
                 GKAdd(r, event);
-                GKAdd(r, @"");
             }
         }
     }
 
-    GKAdd(r, @"4. SECURITY RUNTIME INSPECTION");
-    GKAdd(r, @"------------------------------");
-    GKAdd(r, @"Read-only class and selector enumeration.");
-    GKAdd(r, @"No security methods were called, hooked or modified.");
-    GKAdd(r, GKInspectSecurityRuntime());
     GKAdd(r, @"");
-
     GKAdd(r, @"5. FIREBASE CLASS AVAILABILITY");
     GKAdd(r, @"------------------------------");
 
@@ -426,7 +509,6 @@ static NSString *GKCreateReport(void) {
     GKAdd(r, [NSString stringWithFormat:
         @"URL-task hook: %@",
         GKOriginalURLTask ? @"INSTALLED" : @"NOT INSTALLED"]);
-    GKAdd(r, @"Other networking APIs may not be captured.");
 
     GKAdd(r, @"");
     GKAdd(r, @"=================================");
@@ -487,7 +569,7 @@ static void GKShowReport(void) {
     UIViewController *top = GKTop(window.rootViewController);
 
     UIAlertController *alert =
-        [UIAlertController alertControllerWithTitle:@"GK Diagnostics v8"
+        [UIAlertController alertControllerWithTitle:@"GK Diagnostics v9"
             message:report
             preferredStyle:UIAlertControllerStyleAlert];
 
@@ -527,12 +609,19 @@ static void GKShowReport(void) {
     @autoreleasepool {
         GKNetworkEvents = [NSMutableArray array];
         GKReceiptSnapshots = [NSMutableArray array];
+        GKSecurityEvents = [NSMutableArray array];
 
-        NSLog(@"[GKDiagnostics] Version 8 loaded at %@", GKTime());
+        NSLog(@"[GKDiagnostics] Version 9 loaded at %@", GKTime());
 
         GKInstallNetworkHooks();
 
-        // Capture receipt metadata shortly after launch.
+        // Inspect the security method shortly after launch.
+        dispatch_after(
+            dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
+            dispatch_get_main_queue(), ^{
+                GKInspectSecurityMethod();
+            });
+
         dispatch_after(
             dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
             dispatch_get_main_queue(), ^{
@@ -545,7 +634,7 @@ static void GKShowReport(void) {
                 GKCaptureReceipt(@"20 seconds after tweak load");
             });
 
-        // Give time for one login attempt and its response.
+        // Allows time to attempt login and observe the result.
         dispatch_after(
             dispatch_time(DISPATCH_TIME_NOW, 35 * NSEC_PER_SEC),
             dispatch_get_main_queue(), ^{
