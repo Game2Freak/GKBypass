@@ -1,143 +1,104 @@
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
-#import <CoreFoundation/CoreFoundation.h>
+#import <AuthenticationServices/AuthenticationServices.h>
 #import <objc/runtime.h>
 #import <dispatch/dispatch.h>
-#import <dlfcn.h>
 
-static NSString *GKValueDescription(id value) {
-    if (!value || value == [NSNull null]) {
-        return @"NOT PRESENT";
+static NSMutableString *GKAuthLog;
+static BOOL GKAuthStarted = NO;
+
+static void GKLog(NSString *message) {
+    @synchronized (GKAuthLog) {
+        if (!GKAuthLog) {
+            GKAuthLog = [NSMutableString string];
+            [GKAuthLog appendString:@"GK AUTH DIAGNOSTIC V1\n"];
+            [GKAuthLog appendString:@"=====================\n\n"];
+        }
+
+        NSDateFormatter *formatter = [NSDateFormatter new];
+        formatter.dateFormat = @"HH:mm:ss.SSS";
+
+        [GKAuthLog appendFormat:@"%@  %@\n",
+            [formatter stringFromDate:[NSDate date]],
+            message];
+
+        NSLog(@"[GKAuthDiag] %@", message);
     }
-
-    if ([value isKindOfClass:[NSString class]]) {
-        return value;
-    }
-
-    if ([value respondsToSelector:@selector(boolValue)] &&
-        CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()) {
-        return [value boolValue] ? @"YES" : @"NO";
-    }
-
-    return [value description];
 }
 
-static NSString *GKReadEntitlement(
-    void *task,
-    void *copyValueFunction,
-    NSString *key
-) {
-    if (!task || !copyValueFunction) {
-        return @"UNAVAILABLE";
+static NSString *GKReport(void) {
+    @synchronized (GKAuthLog) {
+        return [GKAuthLog copy] ?: @"No diagnostic information available.";
     }
-
-    typedef CFTypeRef (*CopyValueFunction)(
-        CFTypeRef,
-        CFStringRef,
-        CFErrorRef *
-    );
-
-    CopyValueFunction function =
-        (CopyValueFunction)copyValueFunction;
-
-    CFErrorRef error = NULL;
-
-    CFTypeRef value = function(
-        (CFTypeRef)task,
-        (__bridge CFStringRef)key,
-        &error
-    );
-
-    NSString *result = @"NOT PRESENT";
-
-    if (value) {
-        id object = CFBridgingRelease(value);
-        result = GKValueDescription(object);
-    }
-
-    if (error) {
-        CFRelease(error);
-    }
-
-    return result;
 }
 
-static UIViewController *GKTopViewController(
-    UIViewController *controller
-) {
-    if (controller.presentedViewController) {
-        return GKTopViewController(controller.presentedViewController);
+static UIViewController *GKTopController(UIViewController *vc) {
+    if (vc.presentedViewController) {
+        return GKTopController(vc.presentedViewController);
     }
 
-    if ([controller isKindOfClass:[UINavigationController class]]) {
-        return GKTopViewController(
-            ((UINavigationController *)controller).visibleViewController
-        );
+    if ([vc isKindOfClass:[UINavigationController class]]) {
+        return GKTopController(
+            ((UINavigationController *)vc).visibleViewController);
     }
 
-    if ([controller isKindOfClass:[UITabBarController class]]) {
-        return GKTopViewController(
-            ((UITabBarController *)controller).selectedViewController
-        );
+    if ([vc isKindOfClass:[UITabBarController class]]) {
+        return GKTopController(
+            ((UITabBarController *)vc).selectedViewController);
     }
 
-    return controller;
+    return vc;
 }
 
-static void GKShowReport(NSString *report) {
+static void GKShowReport(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        UIApplication *application = [UIApplication sharedApplication];
-
-        UIWindow *keyWindow = nil;
+        UIApplication *app = UIApplication.sharedApplication;
+        UIWindow *window = nil;
 
         if (@available(iOS 13.0, *)) {
-            for (UIScene *scene in application.connectedScenes) {
+            for (UIScene *scene in app.connectedScenes) {
                 if (![scene isKindOfClass:[UIWindowScene class]]) {
                     continue;
                 }
 
-                UIWindowScene *windowScene = (UIWindowScene *)scene;
-
-                for (UIWindow *window in windowScene.windows) {
-                    if (window.isKeyWindow) {
-                        keyWindow = window;
+                for (UIWindow *candidate in
+                     ((UIWindowScene *)scene).windows) {
+                    if (candidate.isKeyWindow) {
+                        window = candidate;
                         break;
                     }
                 }
 
-                if (keyWindow) {
+                if (window) break;
+            }
+        }
+
+        if (!window) {
+            for (UIWindow *candidate in app.windows) {
+                if (candidate.isKeyWindow) {
+                    window = candidate;
                     break;
                 }
             }
         }
 
-        if (!keyWindow) {
-            for (UIWindow *window in application.windows) {
-                if (window.isKeyWindow) {
-                    keyWindow = window;
-                    break;
-                }
-            }
-        }
+        UIViewController *root = window.rootViewController;
+        if (!root) return;
 
-        UIViewController *root = keyWindow.rootViewController;
+        UIViewController *top = GKTopController(root);
+        if (!top || top.presentedViewController) return;
 
-        if (!root) {
-            NSLog(@"[GKBypass V11] %@", report);
-            return;
-        }
-
-        UIViewController *top = GKTopViewController(root);
+        NSString *report = GKReport();
 
         UIAlertController *alert =
-            [UIAlertController alertControllerWithTitle:@"GK Diagnostic V11"
+            [UIAlertController alertControllerWithTitle:@"GK Auth Diagnostic"
                                                 message:report
                                          preferredStyle:UIAlertControllerStyleAlert];
 
         [alert addAction:
             [UIAlertAction actionWithTitle:@"Close"
-                                     style:UIAlertActionStyleDefault
+                                     style:UIAlertActionStyleCancel
                                    handler:nil]];
 
         [alert addAction:
@@ -151,123 +112,111 @@ static void GKShowReport(NSString *report) {
     });
 }
 
-static NSString *GKBuildReport(void) {
-    NSMutableString *report = [NSMutableString string];
+%hook ASWebAuthenticationSession
 
-    [report appendString:@"GK DIAGNOSTIC REPORT - VERSION 11\n"];
-    [report appendString:@"=================================\n\n"];
+- (instancetype)initWithURL:(NSURL *)URL
+          callbackURLScheme:(NSString *)callbackURLScheme
+          completionHandler:(void (^)(NSURL *, NSError *))completionHandler {
 
-    [report appendString:@"1. PROCESS INFORMATION\n"];
-    [report appendString:@"-----------------------\n"];
+    GKAuthStarted = NO;
 
-    [report appendFormat:@"Process name: %@\n",
-        NSProcessInfo.processInfo.processName];
+    GKLog(@"ASWebAuthenticationSession INITIALISED");
 
-    [report appendFormat:@"Process bundle ID: %@\n",
-        NSBundle.mainBundle.bundleIdentifier ?: @"UNKNOWN"];
+    GKLog([NSString stringWithFormat:
+        @"Authentication host: %@",
+        URL.host ?: @"UNKNOWN"]);
 
-    [report appendFormat:@"Main bundle path: %@\n",
-        NSBundle.mainBundle.bundlePath ?: @"UNKNOWN"];
+    GKLog([NSString stringWithFormat:
+        @"Authentication scheme: %@",
+        URL.scheme ?: @"UNKNOWN"]);
 
-    [report appendFormat:@"Executable: %@\n",
-        NSBundle.mainBundle.executablePath ?: @"UNKNOWN"];
+    GKLog([NSString stringWithFormat:
+        @"Expected callback scheme: %@",
+        callbackURLScheme ?: @"UNKNOWN"]);
 
-    [report appendFormat:@"iOS version: %@\n\n",
-        UIDevice.currentDevice.systemVersion];
+    void (^wrappedCompletion)(NSURL *, NSError *) =
+        ^(NSURL *callbackURL, NSError *error) {
 
-    [report appendString:@"2. PROCESS ENTITLEMENTS\n"];
-    [report appendString:@"-----------------------\n"];
+        GKLog(@"AUTHENTICATION CALLBACK RECEIVED");
 
-    void *securityHandle = dlopen(
-        "/System/Library/Frameworks/Security.framework/Security",
-        RTLD_NOW
-    );
+        if (callbackURL) {
+            GKLog([NSString stringWithFormat:
+                @"Callback received: YES"]);
 
-    if (!securityHandle) {
-        [report appendString:@"Security framework: LOAD FAILED\n"];
-        [report appendFormat:@"Loader error: %s\n\n", dlerror() ?: "unknown"];
-        return report;
-    }
+            GKLog([NSString stringWithFormat:
+                @"Callback scheme: %@",
+                callbackURL.scheme ?: @"UNKNOWN"]);
 
-    [report appendString:@"Security framework: LOADED\n"];
+            GKLog([NSString stringWithFormat:
+                @"Callback host: %@",
+                callbackURL.host ?: @"UNKNOWN"]);
+        } else {
+            GKLog(@"Callback URL: NOT PROVIDED");
+        }
 
-    void *createTask = dlsym(
-        securityHandle,
-        "SecTaskCreateFromSelf"
-    );
+        if (error) {
+            GKLog([NSString stringWithFormat:
+                @"Authentication error domain: %@",
+                error.domain ?: @"UNKNOWN"]);
 
-    void *copyValue = dlsym(
-        securityHandle,
-        "SecTaskCopyValueForEntitlement"
-    );
+            GKLog([NSString stringWithFormat:
+                @"Authentication error code: %ld",
+                (long)error.code]);
+        } else {
+            GKLog(@"Authentication error: NONE");
+        }
 
-    [report appendFormat:@"SecTaskCreateFromSelf: %@\n",
-        createTask ? @"FOUND" : @"NOT FOUND"];
+        GKShowReport();
 
-    [report appendFormat:@"SecTaskCopyValueForEntitlement: %@\n\n",
-        copyValue ? @"FOUND" : @"NOT FOUND"];
+        if (completionHandler) {
+            completionHandler(callbackURL, error);
+        }
+    };
 
-    if (!createTask || !copyValue) {
-        [report appendString:@"Unable to inspect process entitlements.\n"];
-        return report;
-    }
-
-    typedef CFTypeRef (*CreateTaskFunction)(CFAllocatorRef);
-
-    CreateTaskFunction createFunction =
-        (CreateTaskFunction)createTask;
-
-    CFTypeRef task = createFunction(kCFAllocatorDefault);
-
-    if (!task) {
-        [report appendString:@"SecTaskCreateFromSelf: FAILED\n"];
-        return report;
-    }
-
-    [report appendString:@"SecTaskCreateFromSelf: SUCCESS\n\n"];
-
-    NSArray *keys = @[
-        @"application-identifier",
-        @"com.apple.developer.team-identifier",
-        @"com.apple.developer.devicecheck.appattest-environment",
-        @"get-task-allow"
-    ];
-
-    for (NSString *key in keys) {
-        NSString *value = GKReadEntitlement(
-            (void *)task,
-            copyValue,
-            key
-        );
-
-        [report appendFormat:@"%@:\n%@\n\n", key, value];
-    }
-
-    CFRelease(task);
-
-    [report appendString:@"3. INTERPRETATION NOTES\n"];
-    [report appendString:@"-----------------------\n"];
-    [report appendString:@"These are entitlements exposed by the running process.\n"];
-    [report appendString:@"They are not extracted from the IPA's embedded signature.\n"];
-    [report appendString:@"NOT PRESENT means the entitlement was not returned.\n"];
-    [report appendString:@"UNAVAILABLE means the inspection function was unavailable.\n"];
-
-    return report;
+    return %orig(URL, callbackURLScheme, wrappedCompletion);
 }
+
+- (BOOL)start {
+    GKLog(@"ASWebAuthenticationSession START CALLED");
+
+    BOOL result = %orig;
+
+    GKAuthStarted = result;
+
+    GKLog([NSString stringWithFormat:
+        @"Authentication session start returned: %@",
+        result ? @"YES" : @"NO"]);
+
+    return result;
+}
+
+- (void)cancel {
+    GKLog(@"ASWebAuthenticationSession CANCEL CALLED");
+    %orig;
+}
+
+%end
 
 %ctor {
     @autoreleasepool {
-        NSLog(@"[GKBypass V11] Diagnostic tweak loaded");
+        GKLog(@"GKAuthDiag V1 LOADED");
+        GKLog(@"Process name: companionApp");
+
+        GKLog([NSString stringWithFormat:
+            @"Bundle identifier: %@",
+            NSBundle.mainBundle.bundleIdentifier ?: @"UNKNOWN"]);
+
+        GKLog(@"Waiting for authentication activity...");
 
         dispatch_after(
-            dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC),
+            dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC),
             dispatch_get_main_queue(),
             ^{
-                NSString *report = GKBuildReport();
+                if (!GKAuthStarted) {
+                    GKLog(@"No successful authentication session start observed yet.");
+                }
 
-                NSLog(@"[GKBypass V11]\n%@", report);
-
-                GKShowReport(report);
+                GKShowReport();
             }
         );
     }
