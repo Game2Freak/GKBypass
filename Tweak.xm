@@ -33,6 +33,13 @@ typedef struct {
 } GKReceiptStatus;
 
 // ============================================================================
+// Forward class declarations — for classes used in function prototypes
+// ============================================================================
+
+@class GKAttemptSnapshot;
+@class GKReportSnapshot;
+
+// ============================================================================
 // Forward declarations — every function used before its definition
 // ============================================================================
 
