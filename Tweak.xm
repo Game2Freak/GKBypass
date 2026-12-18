@@ -70,8 +70,6 @@ static NSString *gkBuildReport(void);
 static NSMutableArray *gEvents = nil;
 static NSMutableArray *gLifecycleEvents = nil;
 static NSMutableArray *gAttempts = nil;
-static NSUInteger gDiscardedEventCount = 0;
-static NSUInteger gDiscardedLifecycleCount = 0;
 static NSUInteger gTotalEventsRecorded = 0;
 static NSUInteger gTotalLifecycleRecorded = 0;
 static NSUInteger gTotalAttemptsRecorded = 0;
