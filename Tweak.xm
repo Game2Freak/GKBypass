@@ -429,6 +429,7 @@ static NSString *gkBuildReport(void) {
 
     [out appendString:@"--- 2. Build and Diagnostic Version ---\n"];
     [out appendFormat:@"Diagnostic build: %@\n\n", GK_DIAG_BUILD_ID];
+    [out appendFormat:@"%@\n", gkProcessInfo()];
 
     [out appendString:@"--- 3. Registered URL Schemes ---\n"];
     [out appendFormat:@"%@\n", gkURLSchemes()];
