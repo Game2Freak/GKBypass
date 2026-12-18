@@ -1,62 +1,280 @@
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
+#import <CoreFoundation/CoreFoundation.h>
 #import <AuthenticationServices/AuthenticationServices.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <mach/mach_time.h>
 
 // ============================================================================
-// GKAuthDiag V5.4.2
-// Build ID: GKAuthDiag-V5.4.2-2026-01-21
+// GKBypass V5.5.4
+// Build ID: GKBypass-V5.5.4-2026-01-26
 // ============================================================================
 
-#define GK_DIAG_BUILD_ID @"GKAuthDiag-V5.4.2-2026-01-21"
-#define GK_MAX_EVENTS 1500
-#define GK_SAMPLE_INTERVAL 0.15
+#define GK_DIAG_BUILD_ID @"GKBypass-V5.5.4-2026-01-26"
+#define GK_MAX_EVENTS 1200
+#define GK_MAX_LIFECYCLE 200
+#define GK_MAX_ATTEMPTS 16
+#define GK_SAMPLE_INTERVAL 0.25
 #define GK_DIAG_WINDOW_TAG 0x474B4449
-#define GK_MAX_SAFE_DESC_LEN 200
 
+// ============================================================================
+// Custom types — defined BEFORE any function declaration that references them
+// ============================================================================
+
+typedef struct {
+    BOOL urlAvailable;
+    BOOL pathAvailable;
+    BOOL fileExists;
+    BOOL metadataAvailable;
+    BOOL regularFile;
+    BOOL readable;
+    unsigned long long fileSize;
+} GKReceiptStatus;
+
+// ============================================================================
+// Forward declarations — every function used before its definition
+// ============================================================================
+
+static void gkCreateOverlayIfNeededOnMain(void);
+static void gkInvalidateOverlay(void);
+static void gkOverlayWindowCleanup(void);
+static void gkStartSamplingTimer(void);
+static void gkStopSamplingTimer(void);
+static UIWindowScene *gkFindActiveScene(void);
+static uint64_t gkMonoNow(void);
+static double gkMonoToSecondsChecked(uint64_t start, uint64_t end, BOOL *outValid);
+static NSString *gkTimestamp(void);
+static void gkAddEvent(NSString *category, NSString *message);
+static void gkAddLifecycleEvent(NSString *message);
+static BOOL gkIsBooleanNumber(NSNumber *value);
+static NSString *gkFormatPlistValue(id value);
+static GKReceiptStatus gkGetReceiptStatus(void);
+static NSString *gkReceiptReportFromStatus(GKReceiptStatus st);
+static NSUInteger gkDiscardedCount(NSUInteger total, NSUInteger retained);
+static GKReportSnapshot *gkSnapshotLocked(void);
+static NSString *gkBuildReport(void);
+
+// ============================================================================
+// Global state — protection domains documented per group
+// ============================================================================
+
+// gLock-protected
 static NSMutableArray *gEvents = nil;
 static NSMutableArray *gLifecycleEvents = nil;
-static NSLock *gLock = nil;
-static BOOL gCollectionActive = YES;
-static NSTimer *gSamplingTimer = nil;
-static NSString *gLastSnapshotHash = nil;
+static NSMutableArray *gAttempts = nil;
 static NSUInteger gDiscardedEventCount = 0;
 static NSUInteger gDiscardedLifecycleCount = 0;
+static NSUInteger gTotalEventsRecorded = 0;
+static NSUInteger gTotalLifecycleRecorded = 0;
+static NSUInteger gTotalAttemptsRecorded = 0;
+static NSInteger gCurrentAttemptID = 0;
+static BOOL gSecurityCheckObservedGlobal = NO;
+static NSString *gSecurityCheckResultGlobal = @"NOT OBSERVED";
+static uint64_t gSecurityCheckMonoGlobal = 0;
 
+// Immutable after %ctor
+static NSLock *gLock = nil;
+static BOOL gCollectionActive = YES;
+
+// Main-thread-only
 static UIWindow *gOverlayWindow = nil;
 static UIButton *gOverlayButton = nil;
 static BOOL gOverlayCreated = NO;
+static BOOL gOverlayNeedsRecreate = NO;
+static NSTimer *gSamplingTimer = nil;
+static NSString *gLastSnapshotHash = nil;
 
-static NSInteger gCurrentAttemptID = 0;
+// ============================================================================
+// Live attempt record — write-once before completionCaptured, then frozen
+// ============================================================================
 
-// Security check state — attempt-scoped
-static BOOL gSecurityCheckObserved = NO;
-static NSString *gSecurityCheckResult = @"NOT OBSERVED";
-static NSInteger gSecurityCheckAttemptID = -1;
-static BOOL gSecurityCheckBeforeLogin = NO;
-static BOOL gSecurityCheckDuringLogin = NO;
+@interface GKAttemptRecord : NSObject
+@property (nonatomic, assign) NSInteger attemptID;
+@property (nonatomic, assign) uint64_t startMono;
+@property (nonatomic, assign) uint64_t completionMono;
+@property (nonatomic, assign) BOOL completionCaptured;
+@property (nonatomic, copy) NSString *errorDomain;
+@property (nonatomic, assign) NSInteger errorCode;
+@property (nonatomic, copy) NSString *errorClassification;
+@property (nonatomic, copy) NSString *userInfoKeysStatus;
+@property (nonatomic, copy) NSString *userInfoKeys;
+@property (nonatomic, copy) NSString *underlyingStatus;
+@property (nonatomic, copy) NSString *underlyingDomain;
+@property (nonatomic, assign) NSInteger underlyingCode;
+@property (nonatomic, copy) NSString *completionMainThread;
+@property (nonatomic, assign) BOOL startHadProvider;
+@property (nonatomic, assign) BOOL startEphemeral;
+@property (nonatomic, assign) BOOL securityCheckObserved;
+@property (nonatomic, copy) NSString *securityCheckResult;
+@property (nonatomic, assign) uint64_t securityCheckMono;
+@end
 
-// Auth completion state (tri-state)
-typedef NS_ENUM(NSInteger, GKAuthCompletionState) {
-    GKAuthCompletionNotCaptured = 0,
-    GKAuthCompletionNoError = 1,
-    GKAuthCompletionError = 2
-};
-static GKAuthCompletionState gAuthCompletionState = GKAuthCompletionNotCaptured;
-static NSString *gLastAuthErrorDomain = nil;
-static NSInteger gLastAuthErrorCode = 0;
-static NSString *gLastAuthErrorDesc = nil;           // filtered localizedDescription
-static NSString *gLastAuthErrorDescStatus = nil;     // CAPTURED / REDACTED / UNAVAILABLE / ABSENT
-static NSString *gLastAuthErrorUserInfoKeys = nil;   // comma-separated key names only
-static NSString *gLastAuthErrorUserInfoStatus = nil; // CAPTURED / UNAVAILABLE / ABSENT
-static NSString *gLastAuthUnderlyingStatus = nil;    // PRESENT / ABSENT / UNAVAILABLE / NOT_NSError
-static NSString *gLastAuthUnderlyingDomain = nil;
-static NSInteger gLastAuthUnderlyingCode = 0;
-static NSString *gLastAuthCompletionMainThread = nil; // YES / NO / UNAVAILABLE
-static BOOL gLastStartHadProvider = NO;
-static BOOL gLastStartEphemeral = NO;
-static NSInteger gAuthCompletionAttemptID = -1;
+@implementation GKAttemptRecord
+@end
+
+// ============================================================================
+// Immutable attempt snapshot — readonly properties, custom initialiser
+// ============================================================================
+
+@interface GKAttemptSnapshot : NSObject
+@property (nonatomic, assign, readonly) NSInteger attemptID;
+@property (nonatomic, assign, readonly) uint64_t startMono;
+@property (nonatomic, assign, readonly) uint64_t completionMono;
+@property (nonatomic, assign, readonly) BOOL completionCaptured;
+@property (nonatomic, copy, readonly) NSString *errorDomain;
+@property (nonatomic, assign, readonly) NSInteger errorCode;
+@property (nonatomic, copy, readonly) NSString *errorClassification;
+@property (nonatomic, copy, readonly) NSString *userInfoKeysStatus;
+@property (nonatomic, copy, readonly) NSString *userInfoKeys;
+@property (nonatomic, copy, readonly) NSString *underlyingStatus;
+@property (nonatomic, copy, readonly) NSString *underlyingDomain;
+@property (nonatomic, assign, readonly) NSInteger underlyingCode;
+@property (nonatomic, copy, readonly) NSString *completionMainThread;
+@property (nonatomic, assign, readonly) BOOL startHadProvider;
+@property (nonatomic, assign, readonly) BOOL startEphemeral;
+@property (nonatomic, assign, readonly) BOOL securityCheckObserved;
+@property (nonatomic, copy, readonly) NSString *securityCheckResult;
+@property (nonatomic, assign, readonly) uint64_t securityCheckMono;
+- (instancetype)initWithRecord:(GKAttemptRecord *)record;
+@end
+
+@implementation GKAttemptSnapshot
+- (instancetype)initWithRecord:(GKAttemptRecord *)record {
+    self = [super init];
+    if (!self) return nil;
+    _attemptID = record.attemptID;
+    _startMono = record.startMono;
+    _completionMono = record.completionMono;
+    _completionCaptured = record.completionCaptured;
+    _errorDomain = [record.errorDomain copy];
+    _errorCode = record.errorCode;
+    _errorClassification = [record.errorClassification copy];
+    _userInfoKeysStatus = [record.userInfoKeysStatus copy];
+    _userInfoKeys = [record.userInfoKeys copy];
+    _underlyingStatus = [record.underlyingStatus copy];
+    _underlyingDomain = [record.underlyingDomain copy];
+    _underlyingCode = record.underlyingCode;
+    _completionMainThread = [record.completionMainThread copy];
+    _startHadProvider = record.startHadProvider;
+    _startEphemeral = record.startEphemeral;
+    _securityCheckObserved = record.securityCheckObserved;
+    _securityCheckResult = [record.securityCheckResult copy];
+    _securityCheckMono = record.securityCheckMono;
+    return self;
+}
+@end
+
+// ============================================================================
+// Immutable report snapshot — readonly properties, custom initialiser
+// ============================================================================
+
+@interface GKReportSnapshot : NSObject
+@property (nonatomic, copy, readonly) NSArray<NSString *> *events;
+@property (nonatomic, copy, readonly) NSArray<NSString *> *lifecycle;
+@property (nonatomic, copy, readonly) NSArray<GKAttemptSnapshot *> *attempts;
+@property (nonatomic, assign, readonly) NSUInteger totalEventsRecorded;
+@property (nonatomic, assign, readonly) NSUInteger totalLifecycleRecorded;
+@property (nonatomic, assign, readonly) NSUInteger totalAttemptsRecorded;
+@property (nonatomic, assign, readonly) NSInteger currentAttemptID;
+@property (nonatomic, assign, readonly) BOOL securityCheckObserved;
+@property (nonatomic, copy, readonly) NSString *securityCheckResult;
+@property (nonatomic, assign, readonly) uint64_t securityCheckMono;
+- (instancetype)initWithEvents:(NSArray<NSString *> *)events
+                     lifecycle:(NSArray<NSString *> *)lifecycle
+                      attempts:(NSArray<GKAttemptSnapshot *> *)attempts
+          totalEventsRecorded:(NSUInteger)totalEvents
+       totalLifecycleRecorded:(NSUInteger)totalLifecycle
+        totalAttemptsRecorded:(NSUInteger)totalAttempts
+              currentAttemptID:(NSInteger)currentAttempt
+         securityCheckObserved:(BOOL)secObserved
+          securityCheckResult:(NSString *)secResult
+            securityCheckMono:(uint64_t)secMono;
+@end
+
+@implementation GKReportSnapshot
+- (instancetype)initWithEvents:(NSArray<NSString *> *)events
+                     lifecycle:(NSArray<NSString *> *)lifecycle
+                      attempts:(NSArray<GKAttemptSnapshot *> *)attempts
+          totalEventsRecorded:(NSUInteger)totalEvents
+       totalLifecycleRecorded:(NSUInteger)totalLifecycle
+        totalAttemptsRecorded:(NSUInteger)totalAttempts
+              currentAttemptID:(NSInteger)currentAttempt
+         securityCheckObserved:(BOOL)secObserved
+          securityCheckResult:(NSString *)secResult
+            securityCheckMono:(uint64_t)secMono {
+    self = [super init];
+    if (!self) return nil;
+    _events = [events copy];
+    _lifecycle = [lifecycle copy];
+    _attempts = [attempts copy];
+    _totalEventsRecorded = totalEvents;
+    _totalLifecycleRecorded = totalLifecycle;
+    _totalAttemptsRecorded = totalAttempts;
+    _currentAttemptID = currentAttempt;
+    _securityCheckObserved = secObserved;
+    _securityCheckResult = [secResult copy];
+    _securityCheckMono = secMono;
+    return self;
+}
+@end
+
+// ============================================================================
+// Snapshot acquisition — caller holds gLock
+// ============================================================================
+
+static GKReportSnapshot *gkSnapshotLocked(void) {
+    NSArray<NSString *> *eventsCopy = [NSArray arrayWithArray:gEvents ?: @[]];
+    NSArray<NSString *> *lifecycleCopy = [NSArray arrayWithArray:gLifecycleEvents ?: @[]];
+    NSMutableArray<GKAttemptSnapshot *> *immAttempts = [NSMutableArray array];
+    for (GKAttemptRecord *r in gAttempts ?: @[]) {
+        [immAttempts addObject:[[GKAttemptSnapshot alloc] initWithRecord:r]];
+    }
+    NSArray<GKAttemptSnapshot *> *attemptsCopy = [NSArray arrayWithArray:immAttempts];
+    return [[GKReportSnapshot alloc]
+            initWithEvents:eventsCopy
+                 lifecycle:lifecycleCopy
+                  attempts:attemptsCopy
+      totalEventsRecorded:gTotalEventsRecorded
+   totalLifecycleRecorded:gTotalLifecycleRecorded
+    totalAttemptsRecorded:gTotalAttemptsRecorded
+          currentAttemptID:gCurrentAttemptID
+     securityCheckObserved:gSecurityCheckObservedGlobal
+      securityCheckResult:[gSecurityCheckResultGlobal copy]
+        securityCheckMono:gSecurityCheckMonoGlobal];
+}
+
+// ============================================================================
+// Discarded count — derived, not tracked separately
+// ============================================================================
+
+static NSUInteger gkDiscardedCount(NSUInteger total, NSUInteger retained) {
+    return total >= retained ? (total - retained) : 0;
+}
+
+// ============================================================================
+// Monotonic timing
+// ============================================================================
+
+static uint64_t gkMonoNow(void) {
+    return mach_absolute_time();
+}
+
+static double gkMonoToSecondsChecked(uint64_t start, uint64_t end, BOOL *outValid) {
+    if (end < start) {
+        if (outValid) *outValid = NO;
+        return 0.0;
+    }
+    static mach_timebase_info_data_t tb;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ mach_timebase_info(&tb); });
+    if (tb.denom == 0) {
+        if (outValid) *outValid = NO;
+        return 0.0;
+    }
+    if (outValid) *outValid = YES;
+    return (double)(end - start) * (double)tb.numer / (double)tb.denom / 1e9;
+}
 
 static NSString *gkTimestamp(void) {
     static NSDateFormatter *fmt = nil;
@@ -69,15 +287,19 @@ static NSString *gkTimestamp(void) {
     return [fmt stringFromDate:[NSDate date]];
 }
 
+// ============================================================================
+// Event logging
+// ============================================================================
+
 static void gkAddEvent(NSString *category, NSString *message) {
     if (!gCollectionActive) return;
     [gLock lock];
     if (!gEvents) gEvents = [NSMutableArray array];
     NSString *line = [NSString stringWithFormat:@"[%@] [%@] %@", gkTimestamp(), category, message];
     [gEvents addObject:line];
+    gTotalEventsRecorded++;
     if (gEvents.count > GK_MAX_EVENTS) {
         [gEvents removeObjectAtIndex:0];
-        gDiscardedEventCount++;
     }
     [gLock unlock];
 }
@@ -87,104 +309,120 @@ static void gkAddLifecycleEvent(NSString *message) {
     if (!gLifecycleEvents) gLifecycleEvents = [NSMutableArray array];
     NSString *line = [NSString stringWithFormat:@"[%@] %@", gkTimestamp(), message];
     [gLifecycleEvents addObject:line];
-    if (gLifecycleEvents.count > 200) {
+    gTotalLifecycleRecorded++;
+    if (gLifecycleEvents.count > GK_MAX_LIFECYCLE) {
         [gLifecycleEvents removeObjectAtIndex:0];
-        gDiscardedLifecycleCount++;
     }
     [gLock unlock];
 }
 
-// ---------------------------------------------------------------------------
-// Conservative description filter — rejects anything that may be sensitive
-// ---------------------------------------------------------------------------
+// ============================================================================
+// Predefined error classification
+// ============================================================================
 
-static NSString *gkFilterDescription(NSString *desc, NSString **outStatus) {
-    if (!desc) {
-        if (outStatus) *outStatus = @"ABSENT (nil description)";
-        return nil;
-    }
-    if (desc.length == 0) {
-        if (outStatus) *outStatus = @"ABSENT (empty description)";
-        return nil;
-    }
-    NSString *lower = [desc lowercaseString];
-    NSArray *forbidden = @[@"http", @"://", @"token", @"bearer", @"cookie",
-                           @"session", @"password", @"secret", @"authorization",
-                           @"credential", @"apikey", @"api_key"];
-    for (NSString *bad in forbidden) {
-        if ([lower rangeOfString:bad].location != NSNotFound) {
-            if (outStatus) *outStatus = [NSString stringWithFormat:@"REDACTED (contains '%@')", bad];
-            return nil;
+static NSString *gkClassifyAuthError(NSString *domain, NSInteger code) {
+    if (!domain) return @"UNCLASSIFIED_NO_DOMAIN";
+    if ([domain isEqualToString:@"com.apple.AuthenticationServices.WebAuthenticationSession"]) {
+        switch (code) {
+            case 1: return @"ASWebAuth_CANCELED_LOGIN";
+            case 2: return @"ASWebAuth_PRESENTATION_CONTEXT_NOT_PROVIDED";
+            case 3: return @"ASWebAuth_PRESENTATION_CONTEXT_INVALID";
+            default: return @"ASWebAuth_UNMAPPED_CODE";
         }
     }
-    if (desc.length > GK_MAX_SAFE_DESC_LEN) {
-        if (outStatus) *outStatus = [NSString stringWithFormat:@"REDACTED (length %lu exceeds limit %d)",
-                                      (unsigned long)desc.length, GK_MAX_SAFE_DESC_LEN];
-        return nil;
-    }
-    if (outStatus) *outStatus = @"CAPTURED";
-    return desc;
+    if ([domain isEqualToString:NSURLErrorDomain]) return @"NSURL_ERROR";
+    if ([domain isEqualToString:NSCocoaErrorDomain]) return @"NSCOCOA_ERROR";
+    if ([domain isEqualToString:NSOSStatusErrorDomain]) return @"NSOSSTATUS_ERROR";
+    return @"UNCLASSIFIED_DOMAIN";
 }
 
-// ---------------------------------------------------------------------------
-// Error metadata extraction — keys only, no values
-// ---------------------------------------------------------------------------
+static NSArray<NSString *> *gkKnownSafeUserInfoKeys(void) {
+    static NSArray *keys = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        keys = @[@"NSLocalizedDescription", @"NSUnderlyingError",
+                 @"NSLocalizedFailureReason", @"NSLocalizedRecoverySuggestion",
+                 @"NSDebugDescription"];
+    });
+    return keys;
+}
 
-static void gkExtractErrorMetadata(NSError *error) {
-    // Description
-    NSString *descStatus = nil;
-    NSString *desc = gkFilterDescription(error.localizedDescription, &descStatus);
-    gLastAuthErrorDesc = desc;
-    gLastAuthErrorDescStatus = descStatus ?: @"UNAVAILABLE";
+// ============================================================================
+// Error metadata — CALLER MUST HOLD gLock
+// ============================================================================
 
-    // userInfo keys only
+static void gkExtractErrorMetadataLocked(GKAttemptRecord *rec, NSError *error) {
+    rec.errorDomain = error.domain;
+    rec.errorCode = error.code;
+    rec.errorClassification = gkClassifyAuthError(error.domain, error.code);
+
     NSDictionary *ui = error.userInfo;
     if (!ui) {
-        gLastAuthErrorUserInfoKeys = nil;
-        gLastAuthErrorUserInfoStatus = @"UNAVAILABLE (userInfo is nil)";
+        rec.userInfoKeysStatus = @"UNAVAILABLE (userInfo is nil)";
     } else if (ui.count == 0) {
-        gLastAuthErrorUserInfoKeys = nil;
-        gLastAuthErrorUserInfoStatus = @"ABSENT (no keys)";
+        rec.userInfoKeysStatus = @"ABSENT (no keys)";
     } else {
-        NSArray *keys = [[ui allKeys] sortedArrayUsingSelector:@selector(compare:)];
-        NSMutableArray *keyNames = [NSMutableArray array];
-        for (id k in keys) {
-            if ([k isKindOfClass:[NSString class]]) {
-                [keyNames addObject:(NSString *)k];
-            } else {
-                [keyNames addObject:[NSString stringWithFormat:@"<non-string key: %@>", NSStringFromClass([k class])]];
-            }
+        NSArray *safeKeys = gkKnownSafeUserInfoKeys();
+        NSMutableArray *present = [NSMutableArray array];
+        for (NSString *k in safeKeys) {
+            if (ui[k] != nil) [present addObject:k];
         }
-        gLastAuthErrorUserInfoKeys = [keyNames componentsJoinedByString:@", "];
-        gLastAuthErrorUserInfoStatus = @"CAPTURED (key names only)";
+        if (present.count > 0) {
+            rec.userInfoKeys = [present componentsJoinedByString:@", "];
+            rec.userInfoKeysStatus = @"CAPTURED (safe key names only)";
+        } else {
+            rec.userInfoKeysStatus = @"PRESENT (no safe keys present)";
+        }
     }
 
-    // Underlying error
     id underlying = ui ? ui[NSUnderlyingErrorKey] : nil;
     if (!ui) {
-        gLastAuthUnderlyingStatus = @"UNAVAILABLE (userInfo is nil)";
-        gLastAuthUnderlyingDomain = nil;
-        gLastAuthUnderlyingCode = 0;
+        rec.underlyingStatus = @"UNAVAILABLE (userInfo is nil)";
     } else if (!underlying) {
-        gLastAuthUnderlyingStatus = @"ABSENT (no NSUnderlyingErrorKey)";
-        gLastAuthUnderlyingDomain = nil;
-        gLastAuthUnderlyingCode = 0;
+        rec.underlyingStatus = @"ABSENT (no NSUnderlyingErrorKey)";
     } else if ([underlying isKindOfClass:[NSError class]]) {
         NSError *u = (NSError *)underlying;
-        gLastAuthUnderlyingStatus = @"PRESENT";
-        gLastAuthUnderlyingDomain = u.domain;
-        gLastAuthUnderlyingCode = u.code;
+        rec.underlyingStatus = @"PRESENT";
+        rec.underlyingDomain = u.domain;
+        rec.underlyingCode = u.code;
     } else {
-        gLastAuthUnderlyingStatus = [NSString stringWithFormat:@"PRESENT but not NSError (class: %@)",
-                                     NSStringFromClass([underlying class])];
-        gLastAuthUnderlyingDomain = nil;
-        gLastAuthUnderlyingCode = 0;
+        rec.underlyingStatus = @"PRESENT but not NSError";
     }
 }
 
-// ---------------------------------------------------------------------------
-// Provisioning profile inspection (profile-declared only)
-// ---------------------------------------------------------------------------
+// ============================================================================
+// CF Boolean detection
+// ============================================================================
+
+static BOOL gkIsBooleanNumber(NSNumber *value) {
+    if (![value isKindOfClass:[NSNumber class]]) return NO;
+    return CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID();
+}
+
+static NSString *gkFormatPlistValue(id value) {
+    if (value == nil) return @"<absent>";
+    if ([value isKindOfClass:[NSString class]]) return (NSString *)value;
+    if ([value isKindOfClass:[NSNumber class]]) {
+        if (gkIsBooleanNumber((NSNumber *)value)) {
+            return [(NSNumber *)value boolValue] ? @"true" : @"false";
+        }
+        return [(NSNumber *)value description];
+    }
+    if ([value isKindOfClass:[NSArray class]]) {
+        return [NSString stringWithFormat:@"<array count %lu>", (unsigned long)[(NSArray *)value count]];
+    }
+    if ([value isKindOfClass:[NSDictionary class]]) {
+        return [NSString stringWithFormat:@"<dict count %lu>", (unsigned long)[(NSDictionary *)value count]];
+    }
+    if ([value isKindOfClass:[NSData class]]) {
+        return [NSString stringWithFormat:@"<data length %lu>", (unsigned long)[(NSData *)value length]];
+    }
+    return [NSString stringWithFormat:@"<unsupported type: %@>", NSStringFromClass([value class])];
+}
+
+// ============================================================================
+// Provisioning profile inspection
+// ============================================================================
 
 static NSString *gkProvisioningProfileReport(void) {
     NSMutableString *out = [NSMutableString string];
@@ -193,129 +431,140 @@ static NSString *gkProvisioningProfileReport(void) {
         profilePath = [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"embedded.mobileprovision"];
     }
     if (!profilePath || ![[NSFileManager defaultManager] fileExistsAtPath:profilePath]) {
-        [out appendString:@"Embedded provisioning profile: ABSENT\n"];
-        [out appendString:@"Effective runtime entitlements: UNKNOWN (profile absent)\n"];
+        [out appendString:@"Embedded provisioning profile: NO (file absent)\n"];
+        [out appendString:@"Effective runtime entitlements: UNAVAILABLE (no profile)\n"];
         return out;
     }
-    [out appendString:@"Embedded provisioning profile: PRESENT\n"];
+    [out appendString:@"Embedded provisioning profile: YES\n"];
     NSData *data = [NSData dataWithContentsOfFile:profilePath];
     if (!data || data.length == 0) {
-        [out appendString:@"Profile readable: UNREADABLE (empty)\n"];
-        [out appendString:@"Effective runtime entitlements: UNKNOWN (profile unreadable)\n"];
+        [out appendString:@"Profile readable: NO (empty file)\n"];
+        [out appendString:@"Effective runtime entitlements: UNAVAILABLE\n"];
         return out;
     }
-    [out appendFormat:@"Profile size: %lu bytes\n", (unsigned long)data.length];
+    [out appendFormat:@"Profile size: %llu bytes\n", (unsigned long long)data.length];
 
     NSRange plistStart = [data rangeOfData:[@"<plist" dataUsingEncoding:NSUTF8StringEncoding]
-                                   options:0
-                                     range:NSMakeRange(0, data.length)];
+                                   options:0 range:NSMakeRange(0, data.length)];
     NSRange plistEnd = [data rangeOfData:[@"</plist>" dataUsingEncoding:NSUTF8StringEncoding]
-                                 options:NSDataSearchBackwards
-                                   range:NSMakeRange(0, data.length)];
+                                 options:NSDataSearchBackwards range:NSMakeRange(0, data.length)];
     if (plistStart.location == NSNotFound || plistEnd.location == NSNotFound ||
         plistEnd.location < plistStart.location) {
-        [out appendString:@"Profile plist boundaries: COULD NOT LOCATE\n"];
-        [out appendString:@"Effective runtime entitlements: UNKNOWN (parsing failed)\n"];
+        [out appendString:@"Profile plist boundaries: UNAVAILABLE (not located)\n"];
         return out;
     }
     NSUInteger payloadLen = plistEnd.location + plistEnd.length - plistStart.location;
     if (plistStart.location + payloadLen > data.length) {
-        [out appendString:@"Profile plist boundaries: INVALID (out of range)\n"];
-        [out appendString:@"Effective runtime entitlements: UNKNOWN (parsing failed)\n"];
+        [out appendString:@"Profile plist boundaries: UNAVAILABLE (invalid range)\n"];
         return out;
     }
     NSData *payload = [data subdataWithRange:NSMakeRange(plistStart.location, payloadLen)];
     NSError *err = nil;
     id plist = [NSPropertyListSerialization propertyListWithData:payload
                                                          options:NSPropertyListImmutable
-                                                          format:NULL
-                                                           error:&err];
+                                                          format:NULL error:&err];
     if (!plist || ![plist isKindOfClass:[NSDictionary class]]) {
-        [out appendFormat:@"Profile plist parse: FAILED (%@)\n", err.localizedDescription ?: @"unknown"];
-        [out appendString:@"Effective runtime entitlements: UNKNOWN (parsing failed)\n"];
+        [out appendString:@"Profile plist parse: UNAVAILABLE (parse failed)\n"];
         return out;
     }
     NSDictionary *dict = (NSDictionary *)plist;
+    [out appendFormat:@"[PROFILE-DECLARED] TeamIdentifier: %@\n", gkFormatPlistValue(dict[@"TeamIdentifier"])];
     NSDictionary *entitlements = dict[@"Entitlements"];
-    [out appendFormat:@"[PROFILE-DECLARED] TeamIdentifier: %@\n", dict[@"TeamIdentifier"] ?: @"<absent>"];
-    [out appendFormat:@"[PROFILE-DECLARED] UUID: %@\n", dict[@"UUID"] ?: @"<absent>"];
     if ([entitlements isKindOfClass:[NSDictionary class]]) {
-        [out appendFormat:@"[PROFILE-DECLARED] application-identifier: %@\n",
-         entitlements[@"application-identifier"] ?: @"<absent>"];
-        [out appendFormat:@"[PROFILE-DECLARED] keychain-access-groups: %@\n",
-         entitlements[@"keychain-access-groups"] ?: @"<absent>"];
-        [out appendFormat:@"[PROFILE-DECLARED] associated-domains: %@\n",
-         entitlements[@"com.apple.developer.associated-domains"] ?: @"<absent>"];
-        [out appendFormat:@"[PROFILE-DECLARED] appattest-environment: %@\n",
-         entitlements[@"com.apple.developer.devicecheck.appattest-environment"] ?: @"<absent>"];
-        [out appendFormat:@"[PROFILE-DECLARED] get-task-allow: %@\n",
-         entitlements[@"get-task-allow"] ?: @"<absent>"];
+        NSArray *keys = @[@"application-identifier",
+                          @"keychain-access-groups",
+                          @"com.apple.developer.associated-domains",
+                          @"com.apple.developer.devicecheck.appattest-environment",
+                          @"get-task-allow"];
+        for (NSString *k in keys) {
+            [out appendFormat:@"[PROFILE-DECLARED] %@: %@\n", k, gkFormatPlistValue(entitlements[k])];
+        }
     } else {
         [out appendString:@"[PROFILE-DECLARED] Entitlements dictionary: <absent>\n"];
     }
-    [out appendString:@"Effective runtime entitlements: UNKNOWN (not inspectable via supported iOS APIs)\n"];
+    [out appendString:@"Effective runtime entitlements: UNAVAILABLE (not inspectable)\n"];
     return out;
 }
 
-// ---------------------------------------------------------------------------
+// ============================================================================
 // Receipt
-// ---------------------------------------------------------------------------
+// ============================================================================
 
-static NSString *gkReceiptReport(void) {
+static GKReceiptStatus gkGetReceiptStatus(void) {
+    GKReceiptStatus st = {0};
     NSURL *receiptURL = [[NSBundle mainBundle] appStoreReceiptURL];
-    NSMutableString *out = [NSMutableString string];
-    [out appendFormat:@"Receipt URL available: %@\n", receiptURL ? @"YES" : @"NO"];
-    if (!receiptURL) {
-        [out appendString:@"Receipt file exists: NO (URL unavailable)\n"];
-        [out appendString:@"Receipt file size: 0 bytes\n"];
-        [out appendString:@"Receipt regular file: NO\n"];
-        [out appendString:@"Receipt readable: NO\n"];
-        return out;
-    }
+    st.urlAvailable = (receiptURL != nil);
+    if (!receiptURL) return st;
     NSString *path = receiptURL.path;
-    if (!path || path.length == 0) {
-        [out appendString:@"Receipt URL path: <empty>\n"];
-        [out appendString:@"Receipt file exists: NO (path unavailable)\n"];
-        [out appendString:@"Receipt file size: 0 bytes\n"];
-        [out appendString:@"Receipt regular file: NO\n"];
-        [out appendString:@"Receipt readable: NO\n"];
-        return out;
-    }
-    [out appendFormat:@"Receipt URL path: %@\n", path];
+    if (!path || path.length == 0) return st;
+    st.pathAvailable = YES;
     NSFileManager *fm = [NSFileManager defaultManager];
     BOOL exists = [fm fileExistsAtPath:path];
-    [out appendFormat:@"Receipt file exists: %@\n", exists ? @"YES" : @"NO"];
+    st.fileExists = exists;
     if (exists) {
         NSError *err = nil;
         NSDictionary *attrs = [fm attributesOfItemAtPath:path error:&err];
         if (attrs) {
-            [out appendFormat:@"Receipt file size: %llu bytes\n", [attrs fileSize]];
-            [out appendFormat:@"Receipt regular file: %@\n",
-             [attrs[NSFileType] isEqual:NSFileTypeRegular] ? @"YES" : @"NO"];
-        } else {
-            [out appendFormat:@"Receipt attributes error: %@\n", err.localizedDescription ?: @"unknown"];
-            [out appendString:@"Receipt file size: <unavailable>\n"];
-            [out appendString:@"Receipt regular file: <unavailable>\n"];
+            st.metadataAvailable = YES;
+            st.fileSize = [attrs fileSize];
+            st.regularFile = [attrs[NSFileType] isEqual:NSFileTypeRegular];
         }
-        [out appendFormat:@"Receipt readable: %@\n",
-         [fm isReadableFileAtPath:path] ? @"YES" : @"NO"];
+        st.readable = [fm isReadableFileAtPath:path];
+    }
+    return st;
+}
+
+static NSString *gkReceiptReportFromStatus(GKReceiptStatus st) {
+    NSMutableString *out = [NSMutableString string];
+    [out appendFormat:@"Receipt URL available: %@\n", st.urlAvailable ? @"YES" : @"NO"];
+    if (!st.urlAvailable || !st.pathAvailable) {
+        [out appendString:@"Receipt URL path: UNAVAILABLE\n"];
+        [out appendString:@"Receipt file exists: UNAVAILABLE\n"];
+        [out appendString:@"Receipt file size: UNAVAILABLE\n"];
+        [out appendString:@"Receipt regular file: UNAVAILABLE\n"];
+        [out appendString:@"Receipt readable: UNAVAILABLE\n"];
+        return out;
+    }
+    [out appendString:@"Receipt URL path: AVAILABLE\n"];
+    [out appendFormat:@"Receipt file exists: %@\n", st.fileExists ? @"YES" : @"NO"];
+    if (st.fileExists) {
+        if (st.metadataAvailable) {
+            [out appendFormat:@"Receipt file size: %llu bytes\n", st.fileSize];
+            [out appendFormat:@"Receipt regular file: %@\n", st.regularFile ? @"YES" : @"NO"];
+        } else {
+            [out appendString:@"Receipt file size: UNAVAILABLE (metadata unavailable)\n"];
+            [out appendString:@"Receipt regular file: UNAVAILABLE (metadata unavailable)\n"];
+        }
+        [out appendFormat:@"Receipt readable: %@\n", st.readable ? @"YES" : @"NO"];
     } else {
-        [out appendString:@"Receipt file size: 0 bytes\n"];
-        [out appendString:@"Receipt regular file: NO\n"];
-        [out appendString:@"Receipt readable: NO\n"];
+        [out appendString:@"Receipt file size: UNAVAILABLE (file not present)\n"];
+        [out appendString:@"Receipt regular file: NO (file not present)\n"];
+        [out appendString:@"Receipt readable: NO (file not present)\n"];
     }
     return out;
 }
 
+static NSString *gkReceiptReport(void) {
+    return gkReceiptReportFromStatus(gkGetReceiptStatus());
+}
+
 static NSString *gkURLSchemes(void) {
-    NSArray *types = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleURLTypes"];
-    if (!types || types.count == 0) return @"<none registered>";
-    NSMutableString *out = [NSMutableString string];
-    for (NSDictionary *type in types) {
-        NSArray *schemes = type[@"CFBundleURLSchemes"];
-        for (NSString *scheme in schemes) [out appendFormat:@"- %@\n", scheme];
+    id types = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleURLTypes"];
+    if (![types isKindOfClass:[NSArray class]] || [(NSArray *)types count] == 0) {
+        return @"<none registered>";
     }
-    return out;
+    NSMutableString *out = [NSMutableString string];
+    for (id entry in (NSArray *)types) {
+        if (![entry isKindOfClass:[NSDictionary class]]) continue;
+        id schemes = ((NSDictionary *)entry)[@"CFBundleURLSchemes"];
+        if (![schemes isKindOfClass:[NSArray class]]) continue;
+        for (id scheme in (NSArray *)schemes) {
+            if ([scheme isKindOfClass:[NSString class]]) {
+                [out appendFormat:@"- %@\n", scheme];
+            }
+        }
+    }
+    return out.length > 0 ? out : @"<none registered>";
 }
 
 static NSString *gkClassAvailability(void) {
@@ -350,17 +599,16 @@ static NSString *gkPresentationSnapshot(void) {
     UIWindow *foregroundKeyWindow = nil;
     NSMutableArray *windowDescs = [NSMutableArray array];
     for (UIScene *scene in app.connectedScenes) {
-        if ([scene isKindOfClass:[UIWindowScene class]]) {
-            UIWindowScene *ws = (UIWindowScene *)scene;
-            for (UIWindow *w in ws.windows) {
-                NSString *owner = (w.tag == GK_DIAG_WINDOW_TAG) ? @"[DIAGNOSTIC-OWNED]" : @"[APP]";
-                [windowDescs addObject:[NSString stringWithFormat:
-                    @"%@ %@ level=%.0f alpha=%.2f hidden=%d key=%d",
-                    owner, NSStringFromClass([w class]), w.windowLevel, w.alpha,
-                    w.isHidden, w.isKeyWindow]];
-                if (w.isKeyWindow && scene.activationState == UISceneActivationStateForegroundActive) {
-                    foregroundKeyWindow = w;
-                }
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        for (UIWindow *w in ws.windows) {
+            NSString *owner = (w.tag == GK_DIAG_WINDOW_TAG) ? @"[DIAGNOSTIC-OWNED]" : @"[APP]";
+            [windowDescs addObject:[NSString stringWithFormat:
+                @"%@ %@ level=%.0f alpha=%.2f hidden=%d key=%d canBecomeKey=%d",
+                owner, NSStringFromClass([w class]), w.windowLevel, w.alpha,
+                w.isHidden, w.isKeyWindow, w.canBecomeKeyWindow]];
+            if (w.isKeyWindow && scene.activationState == UISceneActivationStateForegroundActive) {
+                foregroundKeyWindow = w;
             }
         }
     }
@@ -374,26 +622,19 @@ static NSString *gkPresentationSnapshot(void) {
         [out appendFormat:@"Root VC: %@\n", root ? NSStringFromClass([root class]) : @"<none>"];
         [out appendFormat:@"Root view loaded: %@\n", (root && root.isViewLoaded) ? @"YES" : @"NO"];
         UIView *rootViewIfLoaded = root.viewIfLoaded;
-        [out appendFormat:@"Root view in window (viewIfLoaded): %@\n",
+        [out appendFormat:@"Root view in window: %@\n",
          (rootViewIfLoaded && rootViewIfLoaded.window) ? @"YES" : @"NO"];
-        [out appendFormat:@"Root presenting VC: %@\n",
-         root.presentingViewController ? NSStringFromClass([root.presentingViewController class]) : @"<none>"];
-
         UIViewController *top = root;
         while (top.presentedViewController) top = top.presentedViewController;
         [out appendFormat:@"Top VC: %@\n", top ? NSStringFromClass([top class]) : @"<none>"];
         [out appendFormat:@"Top view loaded: %@\n", (top && top.isViewLoaded) ? @"YES" : @"NO"];
         UIView *topViewIfLoaded = top.viewIfLoaded;
-        [out appendFormat:@"Top view in window (viewIfLoaded): %@\n",
+        [out appendFormat:@"Top view in window: %@\n",
          (topViewIfLoaded && topViewIfLoaded.window) ? @"YES" : @"NO"];
         [out appendFormat:@"Top VC presenting: %@\n",
          top.presentingViewController ? @"YES" : @"NO"];
         [out appendFormat:@"Top VC beingDismissed: %@\n",
          top.beingDismissed ? @"YES" : @"NO"];
-        [out appendFormat:@"Top VC beingPresented: %@\n",
-         top.beingPresented ? @"YES" : @"NO"];
-    } else {
-        [out appendString:@"Root/top VC: <no foreground-active key window>\n"];
     }
     return out;
 }
@@ -403,28 +644,21 @@ static NSString *gkAuthAPIAvailability(void) {
     Class aswa = NSClassFromString(@"ASWebAuthenticationSession");
     [out appendFormat:@"ASWebAuthenticationSession class: %@\n", aswa ? @"present" : @"absent"];
     if (aswa) {
-        SEL initOld = sel_registerName("initWithURL:callbackURLScheme:completionHandler:");
-        SEL initNew = sel_registerName("initWithURL:callback:completionHandler:");
         [out appendFormat:@"Initialiser (callbackURLScheme): %@\n",
-         class_getInstanceMethod(aswa, initOld) ? @"present" : @"absent"];
+         class_getInstanceMethod(aswa, sel_registerName("initWithURL:callbackURLScheme:completionHandler:")) ? @"present" : @"absent"];
         [out appendFormat:@"Initialiser (callback object): %@\n",
-         class_getInstanceMethod(aswa, initNew) ? @"present" : @"absent"];
-        [out appendFormat:@"start method: %@\n",
+         class_getInstanceMethod(aswa, sel_registerName("initWithURL:callback:completionHandler:")) ? @"present" : @"absent"];
+        [out appendFormat:@"start: %@\n",
          class_getInstanceMethod(aswa, sel_registerName("start")) ? @"present" : @"absent"];
-        [out appendFormat:@"cancel method: %@\n",
+        [out appendFormat:@"cancel: %@\n",
          class_getInstanceMethod(aswa, sel_registerName("cancel")) ? @"present" : @"absent"];
         [out appendFormat:@"prefersEphemeralWebBrowserSession: %@\n",
          class_getInstanceMethod(aswa, sel_registerName("setPrefersEphemeralWebBrowserSession:")) ? @"present" : @"absent"];
     }
     Protocol *ctxProto = NSProtocolFromString(@"ASWebAuthenticationPresentationContextProviding");
-    [out appendFormat:@"PresentationContextProviding protocol: %@\n",
-     ctxProto ? @"present" : @"absent"];
-    if (ctxProto) {
-        [out appendFormat:@"presentationAnchorForWebAuthenticationSession: %@\n",
-         protocol_getMethodDescription(ctxProto, sel_registerName("presentationAnchorForWebAuthenticationSession:"), YES, YES).name ? @"present" : @"absent"];
-    }
-    [out appendFormat:@"WKWebView class: %@\n", NSClassFromString(@"WKWebView") ? @"present" : @"absent"];
-    [out appendFormat:@"SFSafariViewController class: %@\n",
+    [out appendFormat:@"PresentationContextProviding protocol: %@\n", ctxProto ? @"present" : @"absent"];
+    [out appendFormat:@"WKWebView: %@\n", NSClassFromString(@"WKWebView") ? @"present" : @"absent"];
+    [out appendFormat:@"SFSafariViewController: %@\n",
      NSClassFromString(@"SFSafariViewController") ? @"present" : @"absent"];
     return out;
 }
@@ -435,117 +669,73 @@ static NSString *gkProcessInfo(void) {
     [out appendFormat:@"Process name: %@\n", pi.processName ?: @"<unknown>"];
     [out appendFormat:@"PID: %d\n", pi.processIdentifier];
     [out appendFormat:@"Bundle ID: %@\n", [[NSBundle mainBundle] bundleIdentifier] ?: @"<unknown>"];
-    [out appendFormat:@"Home directory: %@\n", NSHomeDirectory()];
     NSString *home = NSHomeDirectory();
-    [out appendFormat:@"LiveContainer-like path: %@\n",
-     ([home rangeOfString:@"LiveContainer"].location != NSNotFound) ? @"YES" : @"NO"];
+    [out appendFormat:@"Home directory: %@\n", home ?: @"<unknown>"];
+    BOOL liveLike = home && ([home rangeOfString:@"LiveContainer"].location != NSNotFound);
+    [out appendFormat:@"LiveContainer-like path: %@\n", liveLike ? @"YES" : @"NO"];
     return out;
 }
 
-static NSString *gkSecurityCheckSection(void) {
+// ============================================================================
+// Attempts section from snapshot
+// ============================================================================
+
+static NSString *gkAttemptsSectionFromSnapshot(NSArray<GKAttemptSnapshot *> *snapshot) {
+    if (snapshot.count == 0) return @"<no attempts recorded>\n";
     NSMutableString *out = [NSMutableString string];
-    BOOL clsPresent = (NSClassFromString(@"IOSSecurityChecksProvider") != nil);
-    [out appendFormat:@"Security check class available: %@\n", clsPresent ? @"YES" : @"NO"];
-    if (!clsPresent) {
-        [out appendString:@"Runtime lookup: class NOT FOUND at runtime.\n"];
-        [out appendString:@"Interpretation: The class was not located by NSClassFromString.\n"];
-        [out appendString:@"This does not prove the check is absent from the binary,\n"];
-        [out appendString:@"does not prove it is not invoked via another path,\n"];
-        [out appendString:@"and does not close the security check hypothesis.\n"];
-        [out appendString:@"Hypothesis status: INCONCLUSIVE.\n"];
-    } else {
-        [out appendFormat:@"Genuine security check result: %@\n", gSecurityCheckResult];
-        [out appendFormat:@"Result associated with attempt ID: %ld\n", (long)gSecurityCheckAttemptID];
-        [out appendFormat:@"Observed before login attempt: %@\n",
-         gSecurityCheckBeforeLogin ? @"YES" : @"NO"];
-        [out appendFormat:@"Observed during login attempt: %@\n",
-         gSecurityCheckDuringLogin ? @"YES" : @"NO"];
-        [out appendFormat:@"Collection succeeded: %@\n",
-         ([gSecurityCheckResult isEqualToString:@"NOT OBSERVED"]) ? @"NO" : @"YES"];
-        [out appendString:@"Relationship to login failure: INCONCLUSIVE.\n"];
+    for (GKAttemptSnapshot *rec in snapshot) {
+        [out appendFormat:@"--- Attempt %ld ---\n", (long)rec.attemptID];
+        [out appendFormat:@"Start monotonic: %llu\n", (unsigned long long)rec.startMono];
+        if (rec.completionCaptured) {
+            BOOL valid = NO;
+            double elapsed = gkMonoToSecondsChecked(rec.startMono, rec.completionMono, &valid);
+            [out appendString:@"Completion captured: YES\n"];
+            [out appendFormat:@"Completion monotonic: %llu\n", (unsigned long long)rec.completionMono];
+            if (valid) {
+                [out appendFormat:@"Elapsed (monotonic): %.3f s\n", elapsed];
+            } else {
+                [out appendString:@"Elapsed: INVALID (completion monotonic before start)\n"];
+            }
+            [out appendFormat:@"Error domain: %@\n", rec.errorDomain ?: @"<nil>"];
+            [out appendFormat:@"Error code: %ld\n", (long)rec.errorCode];
+            [out appendFormat:@"Error classification: %@\n", rec.errorClassification ?: @"<unclassified>"];
+            [out appendFormat:@"userInfo keys status: %@\n", rec.userInfoKeysStatus ?: @"UNAVAILABLE"];
+            if (rec.userInfoKeys) {
+                [out appendFormat:@"userInfo safe keys: %@\n", rec.userInfoKeys];
+            }
+            [out appendFormat:@"Underlying status: %@\n", rec.underlyingStatus ?: @"UNAVAILABLE"];
+            if ([rec.underlyingStatus isEqualToString:@"PRESENT"]) {
+                [out appendFormat:@"Underlying domain: %@\n", rec.underlyingDomain ?: @"<nil>"];
+                [out appendFormat:@"Underlying code: %ld\n", (long)rec.underlyingCode];
+            }
+            [out appendFormat:@"Completion on main thread: %@\n", rec.completionMainThread ?: @"UNAVAILABLE"];
+        } else {
+            [out appendString:@"Completion captured: NO\n"];
+            [out appendString:@"Elapsed: UNAVAILABLE (completion not captured)\n"];
+        }
+        [out appendFormat:@"Start had provider: %@\n", rec.startHadProvider ? @"YES" : @"NO"];
+        [out appendFormat:@"Start ephemeral: %@\n", rec.startEphemeral ? @"YES" : @"NO"];
+        [out appendFormat:@"Security check observed: %@\n", rec.securityCheckObserved ? @"YES" : @"NO"];
+        if (rec.securityCheckObserved) {
+            [out appendFormat:@"Security check result: %@\n", rec.securityCheckResult ?: @"<unknown>"];
+            [out appendFormat:@"Security check monotonic: %llu\n", (unsigned long long)rec.securityCheckMono];
+        }
+        [out appendString:@"\n"];
     }
-    [out appendFormat:@"Current attempt ID: %ld\n", (long)gCurrentAttemptID];
-    [out appendFormat:@"Observed flag: %@\n", gSecurityCheckObserved ? @"YES" : @"NO"];
     return out;
 }
 
-static NSString *gkAuthCompletionSection(void) {
-    NSMutableString *out = [NSMutableString string];
-    switch (gAuthCompletionState) {
-        case GKAuthCompletionNotCaptured:
-            [out appendString:@"Auth completion state: NOT CAPTURED\n"];
-            [out appendString:@"Interpretation: Completion handler was not invoked during observation.\n"];
-            [out appendString:@"This does NOT prove no error occurred.\n"];
-            break;
-        case GKAuthCompletionNoError:
-            [out appendString:@"Auth completion state: CAPTURED (no error)\n"];
-            [out appendString:@"Interpretation: Completion handler invoked with nil error.\n"];
-            [out appendString:@"Localized description: NOT APPLICABLE (no error)\n"];
-            [out appendString:@"Underlying error present: NOT APPLICABLE (no error)\n"];
-            [out appendString:@"userInfo keys: NOT APPLICABLE (no error)\n"];
-            [out appendFormat:@"Completion invoked on main thread: %@\n",
-             gLastAuthCompletionMainThread ?: @"UNAVAILABLE"];
-            break;
-        case GKAuthCompletionError:
-            [out appendString:@"Auth completion state: CAPTURED (error)\n"];
-            [out appendFormat:@"Error domain: %@\n", gLastAuthErrorDomain ?: @"<nil>"];
-            [out appendFormat:@"Error code: %ld\n", (long)gLastAuthErrorCode];
-            [out appendFormat:@"Error associated with attempt ID: %ld\n", (long)gAuthCompletionAttemptID];
-            [out appendString:@"Code interpretation (AuthenticationServices domain only):\n"];
-            if ([gLastAuthErrorDomain isEqualToString:@"com.apple.AuthenticationServices.WebAuthenticationSession"]) {
-                if (gLastAuthErrorCode == 1) {
-                    [out appendString:@"  1 = CanceledLogin\n"];
-                    [out appendString:@"  Note: This indicates cancellation. It does not independently\n"];
-                    [out appendString:@"  establish the cause of cancellation or who initiated it.\n"];
-                } else if (gLastAuthErrorCode == 2) {
-                    [out appendString:@"  2 = PresentationContextNotProvided\n"];
-                } else if (gLastAuthErrorCode == 3) {
-                    [out appendString:@"  3 = PresentationContextInvalid\n"];
-                } else {
-                    [out appendFormat:@"  %ld = <code not mapped in this report>\n", (long)gLastAuthErrorCode];
-                }
-            } else {
-                [out appendString:@"  <domain not mapped>\n"];
-            }
-            [out appendFormat:@"Localized description status: %@\n",
-             gLastAuthErrorDescStatus ?: @"UNAVAILABLE"];
-            if (gLastAuthErrorDesc) {
-                [out appendFormat:@"Localized description: %@\n", gLastAuthErrorDesc];
-            } else {
-                [out appendString:@"Localized description: <not included>\n"];
-            }
-            [out appendFormat:@"userInfo keys status: %@\n",
-             gLastAuthErrorUserInfoStatus ?: @"UNAVAILABLE"];
-            if (gLastAuthErrorUserInfoKeys) {
-                [out appendFormat:@"userInfo keys (names only): %@\n", gLastAuthErrorUserInfoKeys];
-            } else {
-                [out appendString:@"userInfo keys (names only): <none available>\n"];
-            }
-            [out appendFormat:@"Underlying error status: %@\n",
-             gLastAuthUnderlyingStatus ?: @"UNAVAILABLE"];
-            if ([gLastAuthUnderlyingStatus isEqualToString:@"PRESENT"]) {
-                [out appendFormat:@"Underlying error domain: %@\n",
-                 gLastAuthUnderlyingDomain ?: @"<nil>"];
-                [out appendFormat:@"Underlying error code: %ld\n",
-                 (long)gLastAuthUnderlyingCode];
-            } else {
-                [out appendString:@"Underlying error domain: <not applicable>\n"];
-                [out appendString:@"Underlying error code: <not applicable>\n"];
-            }
-            [out appendFormat:@"Completion invoked on main thread: %@\n",
-             gLastAuthCompletionMainThread ?: @"UNAVAILABLE"];
-            [out appendFormat:@"Presentation context provider set at start: %@\n",
-             gLastStartHadProvider ? @"YES" : @"NO"];
-            [out appendFormat:@"Ephemeral browser session at start: %@\n",
-             gLastStartEphemeral ? @"YES" : @"NO"];
-            break;
-    }
-    return out;
-}
+// ============================================================================
+// Report builder — one lock acquisition, immutable snapshot
+// ============================================================================
 
 static NSString *gkBuildReport(void) {
+    [gLock lock];
+    GKReportSnapshot *snap = gkSnapshotLocked();
+    [gLock unlock];
+
     NSMutableString *out = [NSMutableString string];
-    [out appendString:@"=== GKAuthDiag V5.4.2 Report ===\n"];
+    [out appendString:@"=== GKBypass V5.5.4 Report ===\n"];
     [out appendFormat:@"Build ID: %@\n", GK_DIAG_BUILD_ID];
     [out appendFormat:@"Report time: %@\n\n", gkTimestamp()];
 
@@ -570,18 +760,19 @@ static NSString *gkBuildReport(void) {
     [out appendFormat:@"%@\n", gkURLSchemes()];
 
     [out appendString:@"--- 4. Receipt Metadata ---\n"];
-    [out appendFormat:@"%@\n", gkReceiptReport()];
+    GKReceiptStatus receiptSt = gkGetReceiptStatus();
+    [out appendFormat:@"%@\n", gkReceiptReportFromStatus(receiptSt)];
 
     [out appendString:@"--- 5. Runtime Class Availability ---\n"];
     [out appendFormat:@"%@\n", gkClassAvailability()];
 
     [out appendString:@"--- 6. Lifecycle Monitoring ---\n"];
-    [gLock lock];
-    NSArray *lifeCopy = [gLifecycleEvents copy];
-    [gLock unlock];
-    if (lifeCopy.count == 0) [out appendString:@"<no lifecycle events recorded>\n"];
-    else for (NSString *e in lifeCopy) [out appendFormat:@"%@\n", e];
-    [out appendFormat:@"Discarded lifecycle events: %lu\n\n", (unsigned long)gDiscardedLifecycleCount];
+    if (snap.lifecycle.count == 0) [out appendString:@"<no lifecycle events recorded>\n"];
+    else for (NSString *e in snap.lifecycle) [out appendFormat:@"%@\n", e];
+    [out appendFormat:@"Lifecycle retained: %lu\n", (unsigned long)snap.lifecycle.count];
+    [out appendFormat:@"Lifecycle total recorded: %lu\n", (unsigned long)snap.totalLifecycleRecorded];
+    [out appendFormat:@"Lifecycle discarded: %lu\n\n",
+     (unsigned long)gkDiscardedCount(snap.totalLifecycleRecorded, snap.lifecycle.count)];
 
     [out appendString:@"--- 7. Presentation Environment (current) ---\n"];
     [out appendFormat:@"%@\n", gkPresentationSnapshot()];
@@ -592,81 +783,114 @@ static NSString *gkBuildReport(void) {
     [out appendString:@"--- 9. Signing and Capability Metadata ---\n"];
     [out appendFormat:@"%@\n", gkProvisioningProfileReport()];
 
-    [out appendString:@"--- 10. Authentication Environment Observations ---\n"];
-    [out appendFormat:@"Current activation state: %ld\n", (long)[UIApplication sharedApplication].applicationState];
-    [out appendFormat:@"ASWebAuthenticationSession available: %@\n",
-     NSClassFromString(@"ASWebAuthenticationSession") ? @"YES" : @"NO"];
-    [out appendFormat:@"%@\n", gkAuthCompletionSection()];
+    [out appendString:@"--- 10. Authentication Attempts ---\n"];
+    [out appendFormat:@"%@\n", gkAttemptsSectionFromSnapshot(snap.attempts)];
+    [out appendFormat:@"Attempts retained: %lu\n", (unsigned long)snap.attempts.count];
+    [out appendFormat:@"Attempts total recorded: %lu\n", (unsigned long)snap.totalAttemptsRecorded];
+    [out appendFormat:@"Attempts discarded: %lu\n\n",
+     (unsigned long)gkDiscardedCount(snap.totalAttemptsRecorded, snap.attempts.count)];
 
     [out appendString:@"--- 11. Security Check Investigation ---\n"];
-    [out appendFormat:@"%@\n", gkSecurityCheckSection()];
+    BOOL clsPresent = (NSClassFromString(@"IOSSecurityChecksProvider") != nil);
+    [out appendFormat:@"Security check class available: %@\n", clsPresent ? @"YES" : @"NO"];
+    if (!clsPresent) {
+        [out appendString:@"Runtime lookup: class NOT FOUND at runtime.\n"];
+        [out appendString:@"Interpretation: NSClassFromString returned nil.\n"];
+        [out appendString:@"This does not prove the check is absent from the binary,\n"];
+        [out appendString:@"does not prove it is not invoked via another path,\n"];
+        [out appendString:@"and does not close the security check hypothesis.\n"];
+        [out appendString:@"Hypothesis status: INCONCLUSIVE.\n"];
+    } else {
+        [out appendFormat:@"Genuine security check result: %@\n", snap.securityCheckResult];
+        [out appendFormat:@"Observed flag: %@\n", snap.securityCheckObserved ? @"YES" : @"NO"];
+        [out appendFormat:@"Observation monotonic: %llu\n", (unsigned long long)snap.securityCheckMono];
+        [out appendString:@"Relationship to login failure: INCONCLUSIVE.\n"];
+    }
+    [out appendFormat:@"Current attempt ID: %ld\n\n", (long)snap.currentAttemptID];
 
     [out appendString:@"--- 12. Timestamped Test Events ---\n"];
-    [gLock lock];
-    NSArray *eventsCopy = [gEvents copy];
-    [gLock unlock];
-    if (eventsCopy.count == 0) [out appendString:@"<no events recorded>\n"];
-    else for (NSString *e in eventsCopy) [out appendFormat:@"%@\n", e];
-    [out appendFormat:@"Discarded events: %lu\n\n", (unsigned long)gDiscardedEventCount];
+    if (snap.events.count == 0) [out appendString:@"<no events recorded>\n"];
+    else for (NSString *e in snap.events) [out appendFormat:@"%@\n", e];
+    [out appendFormat:@"Events retained: %lu\n", (unsigned long)snap.events.count];
+    [out appendFormat:@"Events total recorded: %lu\n", (unsigned long)snap.totalEventsRecorded];
+    [out appendFormat:@"Events discarded: %lu\n\n",
+     (unsigned long)gkDiscardedCount(snap.totalEventsRecorded, snap.events.count)];
 
     [out appendString:@"--- 13. Diagnostic Limitations ---\n"];
-    [out appendString:@"- Profile-declared entitlements are not effective runtime entitlements.\n"];
-    [out appendString:@"- Effective runtime entitlements: UNKNOWN.\n"];
+    [out appendString:@"- The report is generated from a single gLock acquisition. Events\n"];
+    [out appendString:@"  occurring after the snapshot are not included.\n"];
+    [out appendString:@"- Attempt records are copied into immutable GKAttemptSnapshot\n"];
+    [out appendString:@"  values before the lock is released. Subsequent mutation of\n"];
+    [out appendString:@"  the live GKAttemptRecord cannot affect this report.\n"];
+    [out appendString:@"- The events and lifecycle arrays are immutable copies whose\n"];
+    [out appendString:@"  elements are immutable NSString values.\n"];
+    [out appendString:@"- gLock-protected state is documented per variable. Main-thread-\n"];
+    [out appendString:@"  only state is documented per variable. No claim is made that\n"];
+    [out appendString:@"  all state is synchronized; only the documented groups are.\n"];
+    [out appendString:@"- error.userInfo is inspected for the presence of five predefined\n"];
+    [out appendString:@"  keys. The values of those keys are not read. Other keys are not\n"];
+    [out appendString:@"  enumerated. Structured properties of error (domain, code) are\n"];
+    [out appendString:@"  read as documented.\n"];
+    [out appendString:@"- Error classification uses predefined system categories.\n"];
+    [out appendString:@"  Unrestricted localized descriptions are not captured.\n"];
+    [out appendString:@"- UNAVAILABLE means the value could not be determined. It is\n"];
+    [out appendString:@"  not a negative result. NO means a confirmed negative observation.\n"];
+    [out appendString:@"- Receipt file size is reported as UNAVAILABLE when the file is\n"];
+    [out appendString:@"  absent; absence is reported separately as file exists: NO.\n"];
+    [out appendString:@"- Profile-declared entitlements are not effective runtime\n"];
+    [out appendString:@"  entitlements; effective runtime entitlements are UNAVAILABLE.\n"];
     [out appendString:@"- Auth completion NOT CAPTURED does not prove no error occurred.\n"];
-    [out appendString:@"- Error code 1 in AuthenticationServices indicates cancellation;\n"];
-    [out appendString:@"  it does not independently establish timing or cause.\n"];
-    [out appendString:@"- Server-side rejection cannot be directly observed from the client.\n"];
-    [out appendString:@"- Runtime class lookup failure does not prove a class is absent from the binary.\n"];
+    [out appendString:@"- 'ASWebAuth_CANCELED_LOGIN' (code 1) indicates cancellation but\n"];
+    [out appendString:@"  does not independently establish who cancelled or why.\n"];
+    [out appendString:@"- Server-side rejection cannot be directly observed.\n"];
+    [out appendString:@"- Runtime class lookup failure does not prove a class is absent\n"];
+    [out appendString:@"  from the binary.\n"];
     [out appendString:@"- Security check relationship to login failure: INCONCLUSIVE.\n"];
     [out appendString:@"- No simulated or mock results are present in this report.\n"];
-    [out appendString:@"- userInfo keys are reported as names only; values are never read.\n"];
-    [out appendString:@"- Localized descriptions are filtered: URLs, tokens, cookies,\n"];
-    [out appendString:@"  session identifiers, passwords and secrets are redacted.\n"];
-    [out appendString:@"- Underlying error domain/code are captured only when\n"];
-    [out appendString:@"  NSUnderlyingErrorKey exists and is an NSError.\n"];
     [out appendString:@"- No authentication URLs, credentials, cookies, tokens,\n"];
-    [out appendString:@"  callback payloads or call stacks are collected.\n"];
-    [out appendString:@"- 'UNAVAILABLE' means the value could not be obtained;\n"];
-    [out appendString:@"  'ABSENT' means it was legitimately not present.\n\n"];
+    [out appendString:@"  callback payloads or private session information are collected.\n"];
+    [out appendString:@"- Elapsed durations use mach_absolute_time (monotonic). Invalid\n"];
+    [out appendString:@"  measurements are reported as INVALID.\n"];
+    [out appendString:@"- Timer operates while the app is foreground-active. It is not\n"];
+    [out appendString:@"  paused on background; the sampling body checks gCollectionActive.\n"];
+    [out appendString:@"- Overlay is single-window; it is invalidated on scene disconnect\n"];
+    [out appendString:@"  and recreated in the currently active scene on next foreground.\n\n"];
 
-    [out appendString:@"--- 14. Summary of Observed Results ---\n"];
-    [out appendFormat:@"Total events captured: %lu\n", (unsigned long)eventsCopy.count];
-    [out appendFormat:@"Receipt present: %@\n",
-     [[NSFileManager defaultManager] fileExistsAtPath:[[NSBundle mainBundle] appStoreReceiptURL].path] ? @"YES" : @"NO"];
+    [out appendString:@"--- 14. Summary ---\n"];
+    [out appendFormat:@"Events retained: %lu\n", (unsigned long)snap.events.count];
+    [out appendFormat:@"Events total recorded: %lu\n", (unsigned long)snap.totalEventsRecorded];
+    [out appendFormat:@"Events discarded: %lu\n",
+     (unsigned long)gkDiscardedCount(snap.totalEventsRecorded, snap.events.count)];
+    [out appendFormat:@"Attempts retained: %lu\n", (unsigned long)snap.attempts.count];
+    [out appendFormat:@"Attempts total recorded: %lu\n", (unsigned long)snap.totalAttemptsRecorded];
+    [out appendFormat:@"Attempts discarded: %lu\n",
+     (unsigned long)gkDiscardedCount(snap.totalAttemptsRecorded, snap.attempts.count)];
+    [out appendFormat:@"Lifecycle retained: %lu\n", (unsigned long)snap.lifecycle.count];
+    [out appendFormat:@"Lifecycle total recorded: %lu\n", (unsigned long)snap.totalLifecycleRecorded];
+    [out appendFormat:@"Lifecycle discarded: %lu\n",
+     (unsigned long)gkDiscardedCount(snap.totalLifecycleRecorded, snap.lifecycle.count)];
+    [out appendFormat:@"Receipt file exists: %@\n",
+     receiptSt.fileExists ? @"YES" : (receiptSt.urlAvailable && receiptSt.pathAvailable ? @"NO" : @"UNAVAILABLE")];
     [out appendFormat:@"ASWebAuthenticationSession class present: %@\n",
      NSClassFromString(@"ASWebAuthenticationSession") ? @"YES" : @"NO"];
-    [out appendFormat:@"App Attest class present: %@\n",
-     NSClassFromString(@"DCAppAttestService") ? @"YES" : @"NO"];
-    [out appendFormat:@"FIRAppCheck class present: %@\n",
-     NSClassFromString(@"FIRAppCheck") ? @"YES" : @"NO"];
     [out appendFormat:@"Security check class present: %@\n",
      NSClassFromString(@"IOSSecurityChecksProvider") ? @"YES" : @"NO"];
-    [out appendFormat:@"Security check result: %@\n", gSecurityCheckResult];
-    [out appendFormat:@"Auth completion state: %ld\n", (long)gAuthCompletionState];
-    [out appendFormat:@"Auth error domain: %@\n", gLastAuthErrorDomain ?: @"<none>"];
-    [out appendFormat:@"Auth error code: %ld\n", (long)gLastAuthErrorCode];
-    [out appendFormat:@"Auth underlying error status: %@\n", gLastAuthUnderlyingStatus ?: @"<none>"];
-    [out appendFormat:@"Auth completion on main thread: %@\n", gLastAuthCompletionMainThread ?: @"<none>"];
     [out appendString:@"\n=== End of Report ===\n"];
     return out;
 }
 
-// ---------------------------------------------------------------------------
-// Pass-through window — never becomes key
-// ---------------------------------------------------------------------------
+// ============================================================================
+// Overlay window
+// ============================================================================
 
 @interface GKPassThroughWindow : UIWindow
 @end
 
 @implementation GKPassThroughWindow
-- (BOOL)canBecomeKeyWindow {
-    return NO;
-}
+- (BOOL)canBecomeKeyWindow { return NO; }
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *hit = [super hitTest:point withEvent:event];
-    if (hit == self.rootViewController.view) {
-        return nil;
-    }
+    if (hit == self.rootViewController.view) return nil;
     return hit;
 }
 @end
@@ -680,16 +904,38 @@ static NSString *gkBuildReport(void) {
 }
 @end
 
-static void gkCreateOverlayIfNeeded(void) {
-    if (gOverlayCreated) return;
-    UIWindowScene *scene = nil;
+static UIWindowScene *gkFindActiveScene(void) {
     for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
         if ([s isKindOfClass:[UIWindowScene class]] &&
             s.activationState == UISceneActivationStateForegroundActive) {
-            scene = (UIWindowScene *)s;
-            break;
+            return (UIWindowScene *)s;
         }
     }
+    for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+        if ([s isKindOfClass:[UIWindowScene class]]) return (UIWindowScene *)s;
+    }
+    return nil;
+}
+
+static void gkOverlayWindowCleanup(void) {
+    if (gOverlayWindow) {
+        [gOverlayWindow setHidden:YES];
+        gOverlayWindow = nil;
+    }
+    gOverlayButton = nil;
+    gOverlayCreated = NO;
+}
+
+static void gkCreateOverlayIfNeededOnMain(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ gkCreateOverlayIfNeededOnMain(); });
+        return;
+    }
+    if (gOverlayCreated && !gOverlayNeedsRecreate) return;
+    if (gOverlayNeedsRecreate) {
+        gkOverlayWindowCleanup();
+    }
+    UIWindowScene *scene = gkFindActiveScene();
     if (!scene) return;
 
     gOverlayWindow = [[GKPassThroughWindow alloc] initWithWindowScene:scene];
@@ -701,28 +947,44 @@ static void gkCreateOverlayIfNeeded(void) {
     GKOverlayViewController *vc = [[GKOverlayViewController alloc] init];
     gOverlayWindow.rootViewController = vc;
 
-    gOverlayButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    gOverlayButton.translatesAutoresizingMaskIntoConstraints = NO;
-    [gOverlayButton setTitle:@"GK" forState:UIControlStateNormal];
-    [gOverlayButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    gOverlayButton.backgroundColor = [UIColor colorWithRed:0.2 green:0.4 blue:0.8 alpha:0.8];
-    gOverlayButton.titleLabel.font = [UIFont boldSystemFontOfSize:11];
-    gOverlayButton.layer.cornerRadius = 18;
-    gOverlayButton.layer.borderWidth = 1;
-    gOverlayButton.layer.borderColor = [UIColor whiteColor].CGColor;
-    [gOverlayButton addTarget:vc action:@selector(gkCopyReport) forControlEvents:UIControlEventTouchUpInside];
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+    btn.translatesAutoresizingMaskIntoConstraints = NO;
+    [btn setTitle:@"GK" forState:UIControlStateNormal];
+    [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    btn.backgroundColor = [UIColor colorWithRed:0.2 green:0.4 blue:0.8 alpha:0.8];
+    btn.titleLabel.font = [UIFont boldSystemFontOfSize:11];
+    btn.layer.cornerRadius = 18;
+    btn.layer.borderWidth = 1;
+    btn.layer.borderColor = [UIColor whiteColor].CGColor;
+    [btn addTarget:vc action:@selector(gkCopyReport) forControlEvents:UIControlEventTouchUpInside];
 
-    [vc.view addSubview:gOverlayButton];
+    [vc.view addSubview:btn];
     [NSLayoutConstraint activateConstraints:@[
-        [gOverlayButton.widthAnchor constraintEqualToConstant:36],
-        [gOverlayButton.heightAnchor constraintEqualToConstant:36],
-        [gOverlayButton.trailingAnchor constraintEqualToAnchor:vc.view.trailingAnchor constant:-8],
-        [gOverlayButton.topAnchor constraintEqualToAnchor:vc.view.safeAreaLayoutGuide.topAnchor constant:8],
+        [btn.widthAnchor constraintEqualToConstant:36],
+        [btn.heightAnchor constraintEqualToConstant:36],
+        [btn.trailingAnchor constraintEqualToAnchor:vc.view.trailingAnchor constant:-8],
+        [btn.topAnchor constraintEqualToAnchor:vc.view.safeAreaLayoutGuide.topAnchor constant:8],
     ]];
 
+    gOverlayButton = btn;
     gOverlayWindow.hidden = NO;
     gOverlayCreated = YES;
+    gOverlayNeedsRecreate = NO;
     gkAddEvent(@"UI", @"Diagnostic overlay created (canBecomeKey=NO, pass-through, tagged)");
+}
+
+static void gkInvalidateOverlay(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ gkInvalidateOverlay(); });
+        return;
+    }
+    if (!gOverlayCreated && !gOverlayWindow) {
+        gOverlayNeedsRecreate = YES;
+        return;
+    }
+    gkOverlayWindowCleanup();
+    gOverlayNeedsRecreate = YES;
+    gkAddEvent(@"UI", @"Diagnostic overlay invalidated; will recreate on next foreground");
 }
 
 @interface GKOverlayViewController (Actions)
@@ -732,17 +994,22 @@ static void gkCreateOverlayIfNeeded(void) {
 - (void)gkCopyReport {
     NSString *report = gkBuildReport();
     [UIPasteboard generalPasteboard].string = report;
-    if (gOverlayButton) {
-        [gOverlayButton setTitle:@"✓" forState:UIControlStateNormal];
+    UIButton *btn = gOverlayButton;
+    if (btn) {
+        [btn setTitle:@"✓" forState:UIControlStateNormal];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            [gOverlayButton setTitle:@"GK" forState:UIControlStateNormal];
+            [btn setTitle:@"GK" forState:UIControlStateNormal];
         });
     }
 }
 @end
 
 static void gkStartSamplingTimer(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ gkStartSamplingTimer(); });
+        return;
+    }
     if (gSamplingTimer) return;
     gSamplingTimer = [NSTimer scheduledTimerWithTimeInterval:GK_SAMPLE_INTERVAL
                                                       repeats:YES
@@ -750,48 +1017,67 @@ static void gkStartSamplingTimer(void) {
         if (!gCollectionActive) return;
         NSString *snap = gkPresentationSnapshot();
         if (!gLastSnapshotHash || ![gLastSnapshotHash isEqualToString:snap]) {
-            gLastSnapshotHash = snap;
+            gLastSnapshotHash = [snap copy];
             gkAddEvent(@"SNAP", [NSString stringWithFormat:@"Presentation changed:\n%@", snap]);
         }
-        if (!gOverlayCreated) gkCreateOverlayIfNeeded();
+        if (gOverlayNeedsRecreate || !gOverlayCreated) {
+            gkCreateOverlayIfNeededOnMain();
+        }
     }];
 }
 
-// ---------------------------------------------------------------------------
+static void gkStopSamplingTimer(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ gkStopSamplingTimer(); });
+        return;
+    }
+    if (gSamplingTimer) {
+        [gSamplingTimer invalidate];
+        gSamplingTimer = nil;
+    }
+}
+
+// ============================================================================
 // Hooks
-// ---------------------------------------------------------------------------
+// ============================================================================
 
 %hook ASWebAuthenticationSession
 
 - (instancetype)initWithURL:(NSURL *)URL callbackURLScheme:(NSString *)callbackURLScheme completionHandler:(ASWebAuthenticationSessionCompletionHandler)completionHandler {
     ASWebAuthenticationSessionCompletionHandler wrapped = ^(NSURL * _Nullable callbackURL, NSError * _Nullable error) {
         BOOL onMain = [NSThread isMainThread];
-        NSString *mainThreadStr = onMain ? @"YES" : @"NO";
+        uint64_t completionMono = gkMonoNow();
 
         [gLock lock];
-        gAuthCompletionAttemptID = gCurrentAttemptID;
-        gLastAuthCompletionMainThread = mainThreadStr;
-        if (error) {
-            gLastAuthErrorDomain = error.domain;
-            gLastAuthErrorCode = error.code;
-            gAuthCompletionState = GKAuthCompletionError;
-            [gLock unlock];
-            gkExtractErrorMetadata(error);
-            gkAddEvent(@"AUTH", [NSString stringWithFormat:@"Completion error domain=%@ code=%ld onMain=%@",
-                                 error.domain, (long)error.code, mainThreadStr]);
+        GKAttemptRecord *rec = nil;
+        for (GKAttemptRecord *r in gAttempts) {
+            if (r.attemptID == gCurrentAttemptID) { rec = r; break; }
+        }
+        NSInteger capturedID = rec ? rec.attemptID : -1;
+        NSString *capturedClass = nil;
+        if (rec) {
+            rec.completionCaptured = YES;
+            rec.completionMono = completionMono;
+            rec.completionMainThread = onMain ? @"YES" : @"NO";
+            if (error) {
+                gkExtractErrorMetadataLocked(rec, error);
+                capturedClass = rec.errorClassification;
+            } else {
+                rec.errorDomain = nil;
+                rec.errorCode = 0;
+                rec.errorClassification = @"NO_ERROR";
+                rec.userInfoKeysStatus = @"NOT APPLICABLE (no error)";
+                rec.underlyingStatus = @"NOT APPLICABLE (no error)";
+                capturedClass = @"NO_ERROR";
+            }
+        }
+        [gLock unlock];
+
+        if (rec) {
+            gkAddEvent(@"AUTH", [NSString stringWithFormat:@"Attempt %ld completion class=%@ onMain=%d",
+                                 (long)capturedID, capturedClass ?: @"?", onMain]);
         } else {
-            gLastAuthErrorDomain = nil;
-            gLastAuthErrorCode = 0;
-            gLastAuthErrorDesc = nil;
-            gLastAuthErrorDescStatus = @"NOT APPLICABLE (no error)";
-            gLastAuthErrorUserInfoKeys = nil;
-            gLastAuthErrorUserInfoStatus = @"NOT APPLICABLE (no error)";
-            gLastAuthUnderlyingStatus = @"NOT APPLICABLE (no error)";
-            gLastAuthUnderlyingDomain = nil;
-            gLastAuthUnderlyingCode = 0;
-            gAuthCompletionState = GKAuthCompletionNoError;
-            [gLock unlock];
-            gkAddEvent(@"AUTH", [NSString stringWithFormat:@"Completion no error onMain=%@", mainThreadStr]);
+            gkAddEvent(@"AUTH", @"Completion fired with no matching attempt record");
         }
         if (completionHandler) completionHandler(callbackURL, error);
     };
@@ -804,32 +1090,38 @@ static void gkStartSamplingTimer(void) {
 - (instancetype)initWithURL:(NSURL *)URL callback:(ASWebAuthenticationSessionCallback *)callback completionHandler:(ASWebAuthenticationSessionCompletionHandler)completionHandler {
     ASWebAuthenticationSessionCompletionHandler wrapped = ^(NSURL * _Nullable callbackURL, NSError * _Nullable error) {
         BOOL onMain = [NSThread isMainThread];
-        NSString *mainThreadStr = onMain ? @"YES" : @"NO";
+        uint64_t completionMono = gkMonoNow();
 
         [gLock lock];
-        gAuthCompletionAttemptID = gCurrentAttemptID;
-        gLastAuthCompletionMainThread = mainThreadStr;
-        if (error) {
-            gLastAuthErrorDomain = error.domain;
-            gLastAuthErrorCode = error.code;
-            gAuthCompletionState = GKAuthCompletionError;
-            [gLock unlock];
-            gkExtractErrorMetadata(error);
-            gkAddEvent(@"AUTH", [NSString stringWithFormat:@"Completion error domain=%@ code=%ld onMain=%@",
-                                 error.domain, (long)error.code, mainThreadStr]);
+        GKAttemptRecord *rec = nil;
+        for (GKAttemptRecord *r in gAttempts) {
+            if (r.attemptID == gCurrentAttemptID) { rec = r; break; }
+        }
+        NSInteger capturedID = rec ? rec.attemptID : -1;
+        NSString *capturedClass = nil;
+        if (rec) {
+            rec.completionCaptured = YES;
+            rec.completionMono = completionMono;
+            rec.completionMainThread = onMain ? @"YES" : @"NO";
+            if (error) {
+                gkExtractErrorMetadataLocked(rec, error);
+                capturedClass = rec.errorClassification;
+            } else {
+                rec.errorDomain = nil;
+                rec.errorCode = 0;
+                rec.errorClassification = @"NO_ERROR";
+                rec.userInfoKeysStatus = @"NOT APPLICABLE (no error)";
+                rec.underlyingStatus = @"NOT APPLICABLE (no error)";
+                capturedClass = @"NO_ERROR";
+            }
+        }
+        [gLock unlock];
+
+        if (rec) {
+            gkAddEvent(@"AUTH", [NSString stringWithFormat:@"Attempt %ld completion class=%@ onMain=%d",
+                                 (long)capturedID, capturedClass ?: @"?", onMain]);
         } else {
-            gLastAuthErrorDomain = nil;
-            gLastAuthErrorCode = 0;
-            gLastAuthErrorDesc = nil;
-            gLastAuthErrorDescStatus = @"NOT APPLICABLE (no error)";
-            gLastAuthErrorUserInfoKeys = nil;
-            gLastAuthErrorUserInfoStatus = @"NOT APPLICABLE (no error)";
-            gLastAuthUnderlyingStatus = @"NOT APPLICABLE (no error)";
-            gLastAuthUnderlyingDomain = nil;
-            gLastAuthUnderlyingCode = 0;
-            gAuthCompletionState = GKAuthCompletionNoError;
-            [gLock unlock];
-            gkAddEvent(@"AUTH", [NSString stringWithFormat:@"Completion no error onMain=%@", mainThreadStr]);
+            gkAddEvent(@"AUTH", @"Completion fired with no matching attempt record");
         }
         if (completionHandler) completionHandler(callbackURL, error);
     };
@@ -839,29 +1131,46 @@ static void gkStartSamplingTimer(void) {
 }
 
 - (BOOL)start {
+    uint64_t startMono = gkMonoNow();
+
     [gLock lock];
     gCurrentAttemptID++;
     NSInteger thisAttempt = gCurrentAttemptID;
-    gSecurityCheckDuringLogin = NO;
-    gSecurityCheckBeforeLogin = (gSecurityCheckResult != nil && ![gSecurityCheckResult isEqualToString:@"NOT OBSERVED"]);
+
+    GKAttemptRecord *rec = [[GKAttemptRecord alloc] init];
+    rec.attemptID = thisAttempt;
+    rec.startMono = startMono;
+    if (!gAttempts) gAttempts = [NSMutableArray array];
+    [gAttempts addObject:rec];
+    gTotalAttemptsRecorded++;
+    if (gAttempts.count > GK_MAX_ATTEMPTS) [gAttempts removeObjectAtIndex:0];
+
+    if (gSecurityCheckObservedGlobal) {
+        rec.securityCheckObserved = YES;
+        rec.securityCheckResult = [gSecurityCheckResultGlobal copy];
+        rec.securityCheckMono = gSecurityCheckMonoGlobal;
+    }
     [gLock unlock];
 
     ASWebAuthenticationSession *session = self;
     BOOL hasProvider = (session.presentationContextProvider != nil);
     BOOL ephemeral = session.prefersEphemeralWebBrowserSession;
-    gLastStartHadProvider = hasProvider;
-    gLastStartEphemeral = ephemeral;
 
-    gkAddEvent(@"AUTH", [NSString stringWithFormat:@"start CALLED (attempt %ld) provider=%d ephemeral=%d",
+    [gLock lock];
+    rec.startHadProvider = hasProvider;
+    rec.startEphemeral = ephemeral;
+    [gLock unlock];
+
+    gkAddEvent(@"AUTH", [NSString stringWithFormat:@"Attempt %ld start CALLED provider=%d ephemeral=%d",
                          (long)thisAttempt, hasProvider, ephemeral]);
     BOOL result = %orig;
-    gkAddEvent(@"AUTH", [NSString stringWithFormat:@"start RETURNED %@ (attempt %ld)",
-                         result ? @"YES" : @"NO", (long)thisAttempt]);
+    gkAddEvent(@"AUTH", [NSString stringWithFormat:@"Attempt %ld start RETURNED %@",
+                         (long)thisAttempt, result ? @"YES" : @"NO"]);
     return result;
 }
 
 - (void)cancel {
-    gkAddEvent(@"AUTH", [NSString stringWithFormat:@"cancel CALLED (attempt %ld)", (long)gCurrentAttemptID]);
+    gkAddEvent(@"AUTH", [NSString stringWithFormat:@"Attempt %ld cancel CALLED", (long)gCurrentAttemptID]);
     %orig;
 }
 
@@ -872,15 +1181,22 @@ static void gkStartSamplingTimer(void) {
 - (BOOL)passesSecurityChecks {
     gkAddEvent(@"SEC", @"passesSecurityChecks CALLED");
     BOOL result = %orig;
+    uint64_t mono = gkMonoNow();
     [gLock lock];
-    gSecurityCheckObserved = YES;
-    gSecurityCheckResult = result ? @"YES" : @"NO";
-    gSecurityCheckAttemptID = gCurrentAttemptID;
-    if (gCurrentAttemptID > 0) gSecurityCheckDuringLogin = YES;
-    else gSecurityCheckBeforeLogin = YES;
+    gSecurityCheckObservedGlobal = YES;
+    gSecurityCheckResultGlobal = result ? @"YES" : @"NO";
+    gSecurityCheckMonoGlobal = mono;
+    GKAttemptRecord *rec = nil;
+    for (GKAttemptRecord *r in gAttempts) {
+        if (r.attemptID == gCurrentAttemptID) { rec = r; break; }
+    }
+    if (rec) {
+        rec.securityCheckObserved = YES;
+        rec.securityCheckResult = result ? @"YES" : @"NO";
+        rec.securityCheckMono = mono;
+    }
     [gLock unlock];
-    gkAddEvent(@"SEC", [NSString stringWithFormat:@"passesSecurityChecks RETURNED %@ (attempt %ld)",
-                         result ? @"YES" : @"NO", (long)gCurrentAttemptID]);
+    gkAddEvent(@"SEC", [NSString stringWithFormat:@"passesSecurityChecks RETURNED %@", result ? @"YES" : @"NO"]);
     return result;
 }
 
@@ -911,8 +1227,9 @@ static void gkStartSamplingTimer(void) {
     gLock = [[NSLock alloc] init];
     gEvents = [NSMutableArray array];
     gLifecycleEvents = [NSMutableArray array];
+    gAttempts = [NSMutableArray array];
 
-    gkAddEvent(@"INIT", [NSString stringWithFormat:@"GKAuthDiag V5.4.2 loaded (build %@)", GK_DIAG_BUILD_ID]);
+    gkAddEvent(@"INIT", [NSString stringWithFormat:@"GKBypass V5.5.4 loaded (build %@)", GK_DIAG_BUILD_ID]);
     gkAddEvent(@"INIT", [NSString stringWithFormat:@"Bundle: %@",
                          [[NSBundle mainBundle] bundleIdentifier] ?: @"<unknown>"]);
     gkAddEvent(@"INIT", [NSString stringWithFormat:@"Process: %@ PID %d",
@@ -924,7 +1241,7 @@ static void gkStartSamplingTimer(void) {
                 usingBlock:^(NSNotification *n) {
         gkAddLifecycleEvent(@"UIApplicationDidBecomeActiveNotification");
         gkAddEvent(@"LIFE", @"UIApplicationDidBecomeActiveNotification");
-        dispatch_async(dispatch_get_main_queue(), ^{ gkCreateOverlayIfNeeded(); });
+        gkCreateOverlayIfNeededOnMain();
     }];
     [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil
                 usingBlock:^(NSNotification *n) {
@@ -935,6 +1252,7 @@ static void gkStartSamplingTimer(void) {
                 usingBlock:^(NSNotification *n) {
         gkAddLifecycleEvent(@"UISceneDidActivateNotification");
         gkAddEvent(@"LIFE", @"UISceneDidActivateNotification");
+        gkCreateOverlayIfNeededOnMain();
     }];
     [nc addObserverForName:UISceneWillDeactivateNotification object:nil queue:nil
                 usingBlock:^(NSNotification *n) {
@@ -950,6 +1268,13 @@ static void gkStartSamplingTimer(void) {
                 usingBlock:^(NSNotification *n) {
         gkAddLifecycleEvent(@"UISceneWillEnterForegroundNotification");
         gkAddEvent(@"LIFE", @"UISceneWillEnterForegroundNotification");
+        gkCreateOverlayIfNeededOnMain();
+    }];
+    [nc addObserverForName:UISceneDidDisconnectNotification object:nil queue:nil
+                usingBlock:^(NSNotification *n) {
+        gkAddLifecycleEvent(@"UISceneDidDisconnectNotification");
+        gkAddEvent(@"LIFE", @"UISceneDidDisconnectNotification");
+        gkInvalidateOverlay();
     }];
     [nc addObserverForName:UIWindowDidBecomeKeyNotification object:nil queue:nil
                 usingBlock:^(NSNotification *n) {
@@ -969,6 +1294,12 @@ static void gkStartSamplingTimer(void) {
         gkAddLifecycleEvent(msg);
         gkAddEvent(@"LIFE", msg);
     }];
+    [nc addObserverForName:UIApplicationWillTerminateNotification object:nil queue:nil
+                usingBlock:^(NSNotification *n) {
+        gkAddLifecycleEvent(@"UIApplicationWillTerminateNotification");
+        gkAddEvent(@"LIFE", @"UIApplicationWillTerminateNotification");
+        gkStopSamplingTimer();
+    }];
 
     for (NSNumber *sec in @[@5, @15, @30, @60]) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(sec.doubleValue * NSEC_PER_SEC)),
@@ -978,5 +1309,5 @@ static void gkStartSamplingTimer(void) {
         });
     }
 
-    dispatch_async(dispatch_get_main_queue(), ^{ gkStartSamplingTimer(); });
+    gkStartSamplingTimer();
 }
